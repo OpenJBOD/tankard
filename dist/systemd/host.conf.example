@@ -1,0 +1,7 @@
+# /etc/systemd/system/tankard@<name>.service.d/host.conf
+# Generate with: tankard --tank <name> check-config --dropin
+[Service]
+IPAddressAllow=192.0.2.10
+ReadWritePaths=/var/lib/metrics
+# The dynamic user must be able to write the textfile directory, for example:
+# SupplementaryGroups=textfile

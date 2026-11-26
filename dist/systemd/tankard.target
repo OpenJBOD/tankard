@@ -1,0 +1,7 @@
+# Groups every enabled tankard@<name>.service. `systemctl restart tankard.target`
+# acts on all boards; `systemctl enable tankard@<name>` adds one.
+[Unit]
+Description=All tankard instances
+
+[Install]
+WantedBy=multi-user.target

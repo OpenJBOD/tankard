@@ -1,0 +1,6 @@
+[toolchain]
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]
+# Every release cross-compile target must be listed here, or rustup
+# installs the pinned toolchain without it.
+targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu"]

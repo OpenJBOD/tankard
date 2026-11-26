@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["crates/tankard", "crates/tank-mock"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.100.0"
+license = "Apache-2.0"
+authors = ["Andrew G. Dunn <andrew@dunn.dev>"]
+repository = "https://gitlab.com/dunn.dev/tankard"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

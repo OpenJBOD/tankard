@@ -179,8 +179,7 @@ impl<'a> Daemon<'a> {
 
 /// Never returns Ok. READY after the first round, WATCHDOG after every round.
 pub fn run(name: &str, cfg: &Config, token: &str, intervals: Intervals) -> Result<(), String> {
-    let client =
-        Reader::new(&cfg.tank.url, token, cfg.tls.insecure_http).map_err(|e| e.to_string())?;
+    let client = Reader::new(&cfg.tank.url, token, &cfg.tls).map_err(|e| e.to_string())?;
     let mut d = Daemon::new(name, cfg, client, intervals)?;
     let mut ready = false;
     let mut beat = || {

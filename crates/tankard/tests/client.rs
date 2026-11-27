@@ -3,9 +3,10 @@
 use serde_json::json;
 use tank_mock::{Admin, Mock, Options};
 use tankard::client::Client;
+use tankard::config::TlsSection;
 
 fn c(m: &Mock) -> Client {
-    Client::new(&m.url(), "secret\n", true).unwrap()
+    Client::new(&m.url(), "secret\n", &TlsSection::http()).unwrap()
 }
 
 #[test]
@@ -76,7 +77,7 @@ fn power_posts_to_on_and_off_with_no_body() {
         },
     )
     .unwrap();
-    Client::new(&m2.url(), "secret", true)
+    Client::new(&m2.url(), "secret", &TlsSection::http())
         .unwrap()
         .set_power(false)
         .unwrap();
@@ -265,7 +266,7 @@ fn bearer_only_never_cookies() {
     cl.set_beacon(false).unwrap();
     assert!(m.log().iter().all(|l| l.authorized));
     assert!(!m.log().iter().any(|l| l.path.contains("login")));
-    let bad = Client::new(&m.url(), "nope", true).unwrap();
+    let bad = Client::new(&m.url(), "nope", &TlsSection::http()).unwrap();
     assert!(bad.status().is_err());
     assert!(!m.log().last().unwrap().authorized);
 }
@@ -273,7 +274,7 @@ fn bearer_only_never_cookies() {
 #[test]
 fn token_never_in_debug_or_errors() {
     let m = Mock::start("secret-token-value").unwrap();
-    let cl = Client::new(&m.url(), "secret-token-value", true).unwrap();
+    let cl = Client::new(&m.url(), "secret-token-value", &TlsSection::http()).unwrap();
     assert!(!format!("{cl:?}").contains("secret-token-value"));
     let nt = cl.create_token("x").unwrap();
     assert!(!format!("{nt:?}").contains("mocksecret"));
@@ -284,7 +285,7 @@ fn token_never_in_debug_or_errors() {
 
 #[test]
 fn http_needs_insecure_flag() {
-    assert!(Client::new("http://127.0.0.1:1", "t", false).is_err());
+    assert!(Client::new("http://127.0.0.1:1", "t", &TlsSection::default()).is_err());
 }
 
 #[test]

@@ -113,7 +113,7 @@ pub fn run(cli: Cli) -> ExitCode {
 }
 
 fn client(cfg: &config::Config) -> Result<Client, String> {
-    Client::new(&cfg.tank.url, &token()?, cfg.tls.insecure_http).map_err(|e| e.to_string())
+    Client::new(&cfg.tank.url, &token()?, &cfg.tls).map_err(|e| e.to_string())
 }
 
 fn dispatch(cli: &Cli) -> Result<ExitCode, String> {

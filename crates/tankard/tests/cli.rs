@@ -53,7 +53,7 @@ fn tank_flag_resolves_the_instance_name() {
 }
 
 #[test]
-fn pin_sha256_is_refused_everywhere() {
+fn pin_sha256_on_an_http_url_is_refused() {
     let r = Rig::new("a", "tok-a");
     let text = std::fs::read_to_string(&r.cfg).unwrap();
     let pin = format!("[tls]\npin_sha256 = \"{}\"\n", "a".repeat(64));

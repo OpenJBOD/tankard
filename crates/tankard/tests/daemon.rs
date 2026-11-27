@@ -7,7 +7,7 @@ use std::os::unix::net::UnixDatagram;
 use std::time::{Duration, Instant};
 use tankard::{
     client::Reader,
-    config::Config,
+    config::{Config, TlsSection},
     daemon::{Daemon, Intervals},
 };
 
@@ -140,7 +140,7 @@ fn reboot_is_counted() {
     let r = Rig::new("a", "tok-a");
     r.drive("ata-D1", Some(&Rig::temp_json(30)));
     let cfg = Config::load(&r.cfg).unwrap();
-    let client = Reader::new(&r.mock.url(), "tok-a", true).unwrap();
+    let client = Reader::new(&r.mock.url(), "tok-a", &TlsSection::http()).unwrap();
     let iv = Intervals {
         board: Duration::from_millis(10),
         smart: Duration::from_millis(10),
@@ -165,7 +165,7 @@ fn reboot_is_counted_while_unpowered() {
     let r = Rig::new("a", "tok-a");
     r.mock.set_powered(false);
     let cfg = Config::load(&r.cfg).unwrap();
-    let client = Reader::new(&r.mock.url(), "tok-a", true).unwrap();
+    let client = Reader::new(&r.mock.url(), "tok-a", &TlsSection::http()).unwrap();
     let iv = Intervals {
         board: Duration::from_millis(10),
         smart: Duration::from_millis(10),

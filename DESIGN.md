@@ -23,7 +23,8 @@ A host-side daemon and CLI for [OpenJBOD](https://github.com/OpenJBOD) boards ru
 - Metric names: `openjbod_` for values read from the board, `tankard_` for what tankard derives or observes (scrape state, drive temperatures, fan loop, reboots seen). Every series carries `tank="<name>"`.
 - Required config keys are the ones that guard hardware or data: `tank.url`, `metrics.dir`, `smart.devices` and the fan curve and limits. The rest default safely, and unknown keys are errors. `contrib/tankard.example.toml` is the key reference.
 - `power.off_guard` is optional because absent means refuse. The host's own rule (for example "refuse while a pool is imported") lives in the guard, not here.
-- `tls.insecure_http` defaults to false so plain HTTP needs an explicit opt-in. Certificate pinning is not implemented.
+- `tls.insecure_http` defaults to false so plain HTTP needs an explicit opt-in.
+- HTTPS trusts one key, not a CA: `tls.pin_sha256` is curl's `sha256//` SPKI pin, checked by a custom rustls verifier that ignores chain, name and dates but still verifies the handshake signature, so the bearer token is sent only to the pinned key. The stock key is generated once per firmware build and shared by every board flashed from it, so the stock pin identifies the firmware, not the board; a per-board key uploaded through the certificates endpoint closes that.
 - `tank.url` must be an IP literal, because systemd's `IPAddressAllow=` takes addresses, not names. The per-instance allow list is a drop-in rather than an EnvironmentFile, since systemd expands variables in `Exec*=` lines only.
 - Power calls use POST, which Tank already accepts.
 - `smartctl -n standby` never spins up a sleeping drive. Standby counts as the curve's lowest temperature; a failed read counts as unknown.

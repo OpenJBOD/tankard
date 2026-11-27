@@ -1,9 +1,13 @@
 //! Typed Tank API client. Bearer token only, no cookies. Types ignore unknown
 //! fields; the settings `environment` block keeps them so a write echoes what it read.
 
+use crate::config::TlsSection;
+use crate::pin::{Pin, PinConnector};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::time::Duration;
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{Connector, TcpConnector};
 
 #[derive(Debug)]
 pub struct Error(pub String);
@@ -195,24 +199,30 @@ impl std::fmt::Debug for Client {
     }
 }
 
-fn agent(t: Duration) -> ureq::Agent {
-    ureq::Agent::config_builder()
+fn agent(t: Duration, pin: Option<Pin>) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
         .timeout_global(Some(t))
-        .build()
-        .into()
+        .proxy(None)
+        .build();
+    match pin {
+        None => config.into(),
+        Some(pin) => ureq::Agent::with_parts(
+            config,
+            TcpConnector::default().chain(PinConnector::new(pin)),
+            DefaultResolver::default(),
+        ),
+    }
 }
 
 impl Client {
-    /// `insecure_http` must be true to talk plain HTTP. Certificate pinning is not implemented.
-    pub fn new(base: &str, token: &str, insecure_http: bool) -> Res<Client> {
-        if base.starts_with("http://") && !insecure_http {
-            return Err(Error("plain http needs tls.insecure_http = true".into()));
-        }
+    /// https needs a pin and trusts only that key; http needs `insecure_http`.
+    pub fn new(base: &str, token: &str, tls: &TlsSection) -> Res<Client> {
+        let pin = tls.check(base).map_err(|e| Error(e.0))?;
         Ok(Client {
             base: base.trim_end_matches('/').to_owned(),
             token: token.trim().to_owned(),
-            fast: agent(FAST),
-            slow: agent(SLOW),
+            fast: agent(FAST, pin),
+            slow: agent(SLOW, pin),
         })
     }
 
@@ -416,14 +426,14 @@ impl Client {
 /// Read-only view of the board. The daemon holds this, so a write call there fails to compile.
 ///
 /// ```compile_fail,E0599
-/// let r = tankard::client::Reader::new("http://x", "t", true).unwrap();
+/// let r = tankard::client::Reader::new("http://x", "t", &tankard::config::TlsSection::http()).unwrap();
 /// r.set_power(true);
 /// ```
 pub struct Reader(Client);
 
 impl Reader {
-    pub fn new(base: &str, token: &str, insecure_http: bool) -> Res<Reader> {
-        Client::new(base, token, insecure_http).map(Reader)
+    pub fn new(base: &str, token: &str, tls: &TlsSection) -> Res<Reader> {
+        Client::new(base, token, tls).map(Reader)
     }
 
     pub fn status(&self) -> Res<Status> {

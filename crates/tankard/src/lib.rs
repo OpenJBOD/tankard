@@ -8,5 +8,6 @@ pub mod fan;
 pub mod guard;
 pub mod metrics;
 pub mod notify;
+pub mod pin;
 pub mod proc;
 pub mod smart;

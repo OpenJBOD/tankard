@@ -7,7 +7,10 @@
 url = "https://192.0.2.10"
 
 [tls]
-# insecure_http = false         # plain http:// is rejected unless this is true
+# Required for https://: the board key, as curl --pinnedpubkey. Compute it with
+# openssl s_client -connect IP:443 </dev/null | openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64
+pin_sha256 = "sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+# insecure_http = false         # plain http:// is rejected unless this is true; it takes no pin
 
 [metrics]
 # Textfile collector directory; the file is tankard-<name>.prom.

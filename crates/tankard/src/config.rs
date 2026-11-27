@@ -30,6 +30,48 @@ pub struct TankSection {
 pub struct TlsSection {
     #[serde(default)]
     pub insecure_http: bool,
+    /// `sha256//<base64 SHA-256 of the DER SubjectPublicKeyInfo>`, as curl's `--pinnedpubkey`.
+    pub pin_sha256: Option<String>,
+}
+
+impl TlsSection {
+    /// Plain HTTP, for tests and loopback mocks.
+    pub fn http() -> TlsSection {
+        TlsSection {
+            insecure_http: true,
+            pin_sha256: None,
+        }
+    }
+
+    /// Checks the scheme against the pin rules; returns the parsed pin for https.
+    pub fn check(&self, url: &str) -> Result<Option<crate::pin::Pin>, ConfigError> {
+        if url.starts_with("https://") {
+            let Some(p) = &self.pin_sha256 else {
+                return Err(ConfigError(
+                    "an https:// tank.url requires tls.pin_sha256".into(),
+                ));
+            };
+            let pin = crate::pin::Pin::parse(p)
+                .map_err(|e| ConfigError(format!("tls.pin_sha256: {e}")))?;
+            Ok(Some(pin))
+        } else if url.starts_with("http://") {
+            if !self.insecure_http {
+                return Err(ConfigError(
+                    "tank.url must be https://, or http:// with tls.insecure_http = true".into(),
+                ));
+            }
+            if self.pin_sha256.is_some() {
+                return Err(ConfigError(
+                    "tls.pin_sha256 needs an https:// tank.url".into(),
+                ));
+            }
+            Ok(None)
+        } else {
+            Err(ConfigError(
+                "tank.url must be https://, or http:// with tls.insecure_http = true".into(),
+            ))
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -124,12 +166,7 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
-        let https = self.tank.url.starts_with("https://");
-        if !https && !(self.tank.url.starts_with("http://") && self.tls.insecure_http) {
-            return Err(ConfigError(
-                "tank.url must be https://, or http:// with tls.insecure_http = true".into(),
-            ));
-        }
+        self.tls.check(&self.tank.url)?;
         if let Some(g) = &self.power.off_guard {
             if g.is_empty() || g[0].is_empty() {
                 return Err(ConfigError(
@@ -206,6 +243,7 @@ mod tests {
 url = "https://192.0.2.10"
 [tls]
 insecure_http = false
+pin_sha256 = "sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 [metrics]
 dir = "/var/lib/metrics"
 [power]
@@ -245,6 +283,8 @@ max_drop_percent = 5
     const MINIMAL: &str = r#"
 [tank]
 url = "https://192.0.2.10"
+[tls]
+pin_sha256 = "sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 [metrics]
 dir = "/var/lib/metrics"
 [smart]
@@ -296,6 +336,7 @@ max_drop_percent = 5
     #[test]
     fn unknown_keys_are_errors() {
         assert!(Config::parse(&MINIMAL.replace("[metrics]\n", "[metrics]\nbogus = 1\n")).is_err());
+        assert!(Config::parse(&MINIMAL.replace("[tls]\n", "[tls]\nbogus = 1\n")).is_err());
         assert!(Config::parse(&format!("{MINIMAL}[extra]\nx = 1\n")).is_err());
     }
 
@@ -307,10 +348,60 @@ max_drop_percent = 5
         }
     }
 
+    const PIN_LINE: &str =
+        "pin_sha256 = \"sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\n";
+
+    fn err(text: &str) -> String {
+        Config::parse(text).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn https_requires_a_pin() {
+        let e = err(&GOOD.replace(PIN_LINE, ""));
+        assert!(e.contains("requires tls.pin_sha256"), "{e}");
+    }
+
+    #[test]
+    fn other_schemes_are_errors() {
+        let e = err(&GOOD.replace("https://", "ftp://"));
+        assert!(e.contains("must be https://"), "{e}");
+    }
+
     #[test]
     fn http_needs_explicit_opt_in() {
-        let bad = GOOD.replace("https://", "http://");
-        assert!(Config::parse(&bad).is_err());
+        let bad = GOOD.replace("https://", "http://").replace(PIN_LINE, "");
+        assert!(err(&bad).contains("insecure_http"));
+    }
+
+    #[test]
+    fn http_with_opt_in_loads_without_a_pin() {
+        let ok = GOOD
+            .replace("https://", "http://")
+            .replace(PIN_LINE, "")
+            .replace("insecure_http = false", "insecure_http = true");
+        assert!(Config::parse(&ok).unwrap().tls.pin_sha256.is_none());
+    }
+
+    #[test]
+    fn http_rejects_a_pin() {
+        let bad = GOOD
+            .replace("https://", "http://")
+            .replace("insecure_http = false", "insecure_http = true");
+        assert!(err(&bad).contains("needs an https://"));
+    }
+
+    #[test]
+    fn malformed_pins_are_config_errors() {
+        for bad in [
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "sha1//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            "sha256//not base64!",
+            "sha256//AAAA",
+            "sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        ] {
+            let e = err(&GOOD.replace(PIN_LINE, &format!("pin_sha256 = \"{bad}\"\n")));
+            assert!(e.contains("tls.pin_sha256"), "{bad}: {e}");
+        }
     }
 
     #[test]
@@ -327,13 +418,6 @@ max_drop_percent = 5
                 .is_err()
         );
         assert!(Config::parse(&GOOD.replace("min_percent = 20\n", "")).is_err());
-    }
-
-    #[test]
-    fn pin_sha256_is_an_unknown_field() {
-        let pin = format!("[tls]\npin_sha256 = \"{}\"\n", "a".repeat(64));
-        let e = Config::parse(&GOOD.replace("[tls]\n", &pin)).unwrap_err();
-        assert!(e.to_string().contains("unknown field `pin_sha256`"), "{e}");
     }
 
     #[test]

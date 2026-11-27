@@ -1,12 +1,12 @@
 //! Stateful mock of the Tank HTTP API for tests: bearer auth, power, the whole
 //! `environment` block, duty and uptime. Every request is logged. Faults are
 //! injected with methods (`reboot`, `set_fail500`, `set_drop`, `set_silent`).
-//! Plain HTTP only.
+//! Plain HTTP, or HTTPS with a caller-supplied rustls server config.
 
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -114,6 +114,9 @@ pub struct Mock {
     addr: SocketAddr,
     state: Arc<Mutex<State>>,
     stop: Arc<AtomicBool>,
+    tls: bool,
+    bytes_in: Arc<AtomicUsize>,
+    conns: Arc<(AtomicUsize, AtomicUsize)>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -124,6 +127,20 @@ impl Mock {
     }
 
     pub fn start_with(token: &str, opts: Options) -> std::io::Result<Mock> {
+        Mock::spawn(token, opts, None)
+    }
+
+    /// Serve HTTPS with `tls`. `bytes_received` counts request bytes that got
+    /// past the handshake, so a refused client leaves it at zero.
+    pub fn start_tls(token: &str, tls: Arc<rustls::ServerConfig>) -> std::io::Result<Mock> {
+        Mock::spawn(token, Options::default(), Some(tls))
+    }
+
+    fn spawn(
+        token: &str,
+        opts: Options,
+        tls: Option<Arc<rustls::ServerConfig>>,
+    ) -> std::io::Result<Mock> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
         let state = Arc::new(Mutex::new(State {
@@ -148,16 +165,29 @@ impl Mock {
             silent: false,
         }));
         let stop = Arc::new(AtomicBool::new(false));
-        let (st, sp) = (state.clone(), stop.clone());
+        let bytes_in = Arc::new(AtomicUsize::new(0));
+        let conns = Arc::new((AtomicUsize::new(0), AtomicUsize::new(0)));
+        let (st, sp, bytes, cn) = (state.clone(), stop.clone(), bytes_in.clone(), conns.clone());
+        let is_tls = tls.is_some();
         let thread = std::thread::spawn(move || {
             for conn in listener.incoming() {
                 if sp.load(Ordering::SeqCst) {
                     break;
                 }
                 if let Ok(conn) = conn {
-                    let st = st.clone();
+                    cn.0.fetch_add(1, Ordering::SeqCst);
+                    let (st, bytes, tls, cn) = (st.clone(), bytes.clone(), tls.clone(), cn.clone());
                     std::thread::spawn(move || {
-                        let _ = serve(conn, &st);
+                        let _ = match tls {
+                            None => serve(Counted(conn, bytes), &st),
+                            Some(cfg) => match rustls::ServerConnection::new(cfg) {
+                                Ok(c) => {
+                                    serve(Counted(rustls::StreamOwned::new(c, conn), bytes), &st)
+                                }
+                                Err(_) => Ok(()),
+                            },
+                        };
+                        cn.1.fetch_add(1, Ordering::SeqCst);
                     });
                 }
             }
@@ -166,12 +196,41 @@ impl Mock {
             addr,
             state,
             stop,
+            tls: is_tls,
+            bytes_in,
+            conns,
             thread: Some(thread),
         })
     }
 
     pub fn url(&self) -> String {
-        format!("http://{}", self.addr)
+        let scheme = if self.tls { "https" } else { "http" };
+        format!("{scheme}://{}", self.addr)
+    }
+
+    /// Request bytes read from clients, after TLS decryption when serving HTTPS.
+    pub fn bytes_received(&self) -> usize {
+        self.bytes_in.load(Ordering::SeqCst)
+    }
+
+    /// Block until at least one connection was accepted and every accepted
+    /// one has finished; panics on timeout.
+    pub fn wait_idle(&self, timeout: Duration) {
+        let end = Instant::now() + timeout;
+        loop {
+            let (a, f) = (
+                self.conns.0.load(Ordering::SeqCst),
+                self.conns.1.load(Ordering::SeqCst),
+            );
+            if a > 0 && a == f {
+                return;
+            }
+            assert!(
+                Instant::now() < end,
+                "mock not idle: {a} accepted, {f} finished"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     fn st(&self) -> std::sync::MutexGuard<'_, State> {
@@ -267,8 +326,27 @@ fn js(code: u16, v: Value) -> Reply {
     }
 }
 
-fn serve(mut conn: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
-    let mut reader = BufReader::new(conn.try_clone()?);
+struct Counted<S>(S, Arc<AtomicUsize>);
+
+impl<S: Read> Read for Counted<S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read(buf)?;
+        self.1.fetch_add(n, Ordering::SeqCst);
+        Ok(n)
+    }
+}
+
+impl<S: Write> Write for Counted<S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+fn serve(mut conn: impl Read + Write, state: &Mutex<State>) -> std::io::Result<()> {
+    let mut reader = BufReader::new(&mut conn);
     let mut line = String::new();
     reader.read_line(&mut line)?;
     let mut parts = line.split_whitespace();
@@ -296,6 +374,7 @@ fn serve(mut conn: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     let mut raw = vec![0u8; len];
     reader.read_exact(&mut raw)?;
     let body = String::from_utf8_lossy(&raw).into_owned();
+    drop(reader);
     let path = target.split_once('?').map_or(target.as_str(), |(p, _)| p);
 
     let reply = {

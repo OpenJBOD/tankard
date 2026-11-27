@@ -27,6 +27,7 @@ fn textfile_matches_golden() {
         1_700_000_000,
         &Snapshot {
             status: Some(&status),
+            tach_valid: Some(true),
             drives: &drives,
             fan: &fan,
             reboots_seen: 1,

@@ -70,6 +70,33 @@ fn metrics_shadow_and_zero_writes() {
 }
 
 #[test]
+fn tach_valid_comes_from_the_fan_endpoint() {
+    let r = Rig::new("a", "tok-a");
+    r.drive("ata-D1", Some(&Rig::temp_json(30)));
+    r.mock.set_tach_valid(false);
+    let d = r.spawn_daemon();
+    let t = r.wait_prom(15, |t| t.contains("openjbod_fan_tach_valid"));
+    kill(d);
+    assert_eq!(series(&t, "openjbod_fan_tach_valid").as_deref(), Some("0"));
+    assert_eq!(series(&t, "tankard_up").as_deref(), Some("1"));
+    assert!(r.mock.writes().is_empty());
+}
+
+#[test]
+fn fan_endpoint_failure_omits_tach_valid_only() {
+    let r = Rig::new("a", "tok-a");
+    r.drive("ata-D1", Some(&Rig::temp_json(30)));
+    r.mock.set_fan_fail(true);
+    let d = r.spawn_daemon();
+    let t = r.wait_prom(15, |t| t.contains("tankard_fan_target_percent"));
+    kill(d);
+    assert_eq!(series(&t, "tankard_up").as_deref(), Some("1"));
+    assert!(!t.contains("openjbod_fan_tach_valid"), "{t}");
+    assert!(t.contains("tankard_fan_target_percent"));
+    assert!(r.mock.writes().is_empty());
+}
+
+#[test]
 fn unknown_drive_goes_hot() {
     let r = Rig::new("a", "tok-a");
     r.drive("ata-D1", Some(&Rig::temp_json(30)));

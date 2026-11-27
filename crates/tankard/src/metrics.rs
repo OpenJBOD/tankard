@@ -19,6 +19,8 @@ pub struct FanShadow {
 
 pub struct Snapshot<'a> {
     pub status: Option<&'a Status>,
+    /// From `/api/fan`; `None` when that read failed.
+    pub tach_valid: Option<bool>,
     pub drives: &'a [(String, Reading)],
     pub fan: &'a FanShadow,
     /// Uptime regressions seen since tankard started.
@@ -89,6 +91,13 @@ pub fn render(tank: &str, now: u64, snap: &Snapshot) -> String {
             "openjbod_powered",
             "1 when the shelf is powered on.",
             u8::from(s.power.state == "on"),
+        );
+    }
+    if let Some(v) = snap.tach_valid {
+        o.gauge(
+            "openjbod_fan_tach_valid",
+            "1 when the board reads a valid fan tachometer signal.",
+            u8::from(v),
         );
     }
     let temps: Vec<_> = snap
@@ -184,6 +193,7 @@ mod tests {
     fn none() -> Snapshot<'static> {
         Snapshot {
             status: None,
+            tach_valid: None,
             drives: &[],
             fan: &DUMMY,
             reboots_seen: 0,
@@ -203,6 +213,32 @@ mod tests {
     }
 
     #[test]
+    fn tach_valid_gauge_follows_fan_endpoint() {
+        let body = |tach: Option<bool>| {
+            let status: crate::client::Status = serde_json::from_str(
+                r#"{"uptime": 1, "temperature": {"valid": true, "active_source": "onboard"},
+                    "fan": {"valid": true, "rpm": 0, "speed_percent": 40, "fault": true},
+                    "power": {"state": "on"}, "beacon": false}"#,
+            )
+            .unwrap();
+            render(
+                "shelf-a",
+                1,
+                &Snapshot {
+                    status: Some(&status),
+                    tach_valid: tach,
+                    drives: &[],
+                    fan: &DUMMY,
+                    reboots_seen: 0,
+                },
+            )
+        };
+        assert!(body(Some(false)).contains("openjbod_fan_tach_valid{tank=\"shelf-a\"} 0\n"));
+        assert!(body(Some(true)).contains("openjbod_fan_tach_valid{tank=\"shelf-a\"} 1\n"));
+        assert!(!body(None).contains("openjbod_fan_tach_valid"));
+    }
+
+    #[test]
     fn labels_are_escaped() {
         let drives = [("a\"b".to_owned(), Reading::Celsius(30.0))];
         let out = render(
@@ -210,6 +246,7 @@ mod tests {
             1,
             &Snapshot {
                 status: None,
+                tach_valid: None,
                 drives: &drives,
                 fan: &DUMMY,
                 reboots_seen: 0,

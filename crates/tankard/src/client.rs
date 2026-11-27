@@ -447,4 +447,8 @@ impl Reader {
     pub fn settings(&self) -> Res<Settings> {
         self.0.settings()
     }
+
+    pub fn fan(&self) -> Res<Fan> {
+        self.0.fan()
+    }
 }

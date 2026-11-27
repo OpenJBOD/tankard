@@ -80,6 +80,8 @@ struct State {
     log: Vec<Logged>,
     admin: Vec<Admin>,
     fail500: bool,
+    fan_fail500: bool,
+    tach_valid: bool,
     drop_conn: bool,
     silent: bool,
 }
@@ -161,6 +163,8 @@ impl Mock {
             log: Vec::new(),
             admin: Vec::new(),
             fail500: false,
+            fan_fail500: false,
+            tach_valid: true,
             drop_conn: false,
             silent: false,
         }));
@@ -290,8 +294,15 @@ impl Mock {
         s.duty_percent = 25;
     }
 
+    pub fn set_tach_valid(&self, on: bool) {
+        self.st().tach_valid = on;
+    }
     pub fn set_fail500(&self, on: bool) {
         self.st().fail500 = on;
+    }
+    /// Fail only `GET /api/fan`.
+    pub fn set_fan_fail(&self, on: bool) {
+        self.st().fan_fail500 = on;
     }
     pub fn set_drop(&self, on: bool) {
         self.st().drop_conn = on;
@@ -510,12 +521,13 @@ fn route(s: &mut State, method: &str, path: &str, body: &str, raw: &[u8], ctype:
                 "rp2040": {"temperature": 36.3, "valid": true, "unit": "celsius"}
             }),
         ),
+        ("GET", "/api/fan") if s.fan_fail500 => js(500, json!({"status": "error"})),
         ("GET", "/api/fan") => js(
             200,
             json!({
                 "status": "fan_reading",
                 "pwm": {"duty": 64, "percent": duty},
-                "fan": {"rpm": 1200, "tach_valid": true, "fault": false, "stall": false},
+                "fan": {"rpm": if s.tach_valid { 1200 } else { 0 }, "tach_valid": s.tach_valid, "fault": !s.tach_valid, "stall": !s.tach_valid},
                 "control": {"mode": if external(s) { "external" } else { "auto" }, "target_percent": 40},
                 "initialized": true
             }),

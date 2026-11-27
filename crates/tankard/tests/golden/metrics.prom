@@ -19,6 +19,9 @@ openjbod_fan_fault{tank="shelf-a"} 0
 # HELP openjbod_powered 1 when the shelf is powered on.
 # TYPE openjbod_powered gauge
 openjbod_powered{tank="shelf-a"} 1
+# HELP openjbod_fan_tach_valid 1 when the board reads a valid fan tachometer signal.
+# TYPE openjbod_fan_tach_valid gauge
+openjbod_fan_tach_valid{tank="shelf-a"} 1
 # HELP tankard_drive_temp_celsius Drive temperature from smartctl.
 # TYPE tankard_drive_temp_celsius gauge
 tankard_drive_temp_celsius{tank="shelf-a",device="ata-D1"} 34

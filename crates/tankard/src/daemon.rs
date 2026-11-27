@@ -109,6 +109,10 @@ impl<'a> Daemon<'a> {
             .as_ref()
             .and_then(|_| self.client.temp().ok())
             .map(|t| t.active_temperature);
+        let tach_valid = status
+            .as_ref()
+            .and_then(|_| self.client.fan().ok())
+            .map(|f| f.fan.tach_valid);
         let floor = match (&self.tank_curve, board_temp) {
             (Some(c), Some(t)) => Some(interpolate(c, t)),
             _ => None,
@@ -141,6 +145,7 @@ impl<'a> Daemon<'a> {
             unix,
             &Snapshot {
                 status: status.as_ref(),
+                tach_valid,
                 drives: &self.drives,
                 fan: &fan,
                 reboots_seen: self.reboots_seen,

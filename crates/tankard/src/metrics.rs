@@ -21,6 +21,8 @@ pub struct Snapshot<'a> {
     pub status: Option<&'a Status>,
     /// From `/api/fan`; `None` when that read failed.
     pub tach_valid: Option<bool>,
+    /// From `/api/device_info`; `None` when that read failed.
+    pub firmware: Option<&'a str>,
     pub drives: &'a [(String, Reading)],
     pub fan: &'a FanShadow,
     /// Uptime regressions seen since tankard started.
@@ -91,6 +93,14 @@ pub fn render(tank: &str, now: u64, snap: &Snapshot) -> String {
             "openjbod_powered",
             "1 when the shelf is powered on.",
             u8::from(s.power.state == "on"),
+        );
+    }
+    if let Some(v) = snap.firmware {
+        o.family(
+            "openjbod_info",
+            "gauge",
+            "Always 1; the firmware version is a label.",
+            &[(format!(",firmware_version=\"{}\"", esc(v)), "1".into())],
         );
     }
     if let Some(v) = snap.tach_valid {
@@ -194,6 +204,7 @@ mod tests {
         Snapshot {
             status: None,
             tach_valid: None,
+            firmware: None,
             drives: &[],
             fan: &DUMMY,
             reboots_seen: 0,
@@ -227,6 +238,7 @@ mod tests {
                 &Snapshot {
                     status: Some(&status),
                     tach_valid: tach,
+                    firmware: None,
                     drives: &[],
                     fan: &DUMMY,
                     reboots_seen: 0,
@@ -247,12 +259,14 @@ mod tests {
             &Snapshot {
                 status: None,
                 tach_valid: None,
+                firmware: Some("a\"b"),
                 drives: &drives,
                 fan: &DUMMY,
                 reboots_seen: 0,
             },
         );
         assert!(out.contains("device=\"a\\\"b\""));
+        assert!(out.contains("firmware_version=\"a\\\"b\""));
     }
 
     #[test]

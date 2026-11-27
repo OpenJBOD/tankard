@@ -81,6 +81,7 @@ struct State {
     admin: Vec<Admin>,
     fail500: bool,
     fan_fail500: bool,
+    info_fail500: bool,
     tach_valid: bool,
     drop_conn: bool,
     silent: bool,
@@ -164,6 +165,7 @@ impl Mock {
             admin: Vec::new(),
             fail500: false,
             fan_fail500: false,
+            info_fail500: false,
             tach_valid: true,
             drop_conn: false,
             silent: false,
@@ -303,6 +305,10 @@ impl Mock {
     /// Fail only `GET /api/fan`.
     pub fn set_fan_fail(&self, on: bool) {
         self.st().fan_fail500 = on;
+    }
+    /// Fail only `GET /api/device_info`.
+    pub fn set_info_fail(&self, on: bool) {
+        self.st().info_fail500 = on;
     }
     pub fn set_drop(&self, on: bool) {
         self.st().drop_conn = on;
@@ -485,6 +491,7 @@ fn route(s: &mut State, method: &str, path: &str, body: &str, raw: &[u8], ctype:
                 "beacon": s.beacon
             }),
         ),
+        ("GET", "/api/device_info") if s.info_fail500 => js(500, json!({"status": "error"})),
         ("GET", "/api/device_info") => js(
             200,
             json!({

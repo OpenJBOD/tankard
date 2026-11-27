@@ -440,6 +440,10 @@ impl Reader {
         self.0.status()
     }
 
+    pub fn device_info(&self) -> Res<DeviceInfo> {
+        self.0.device_info()
+    }
+
     pub fn temp(&self) -> Res<Temp> {
         self.0.temp()
     }

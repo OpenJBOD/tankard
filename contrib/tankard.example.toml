@@ -4,9 +4,12 @@
 
 [tank]
 # An IP literal: systemd's IPAddressAllow= takes addresses, not names.
+# Give the board a DHCP reservation so this address stays put.
 url = "https://192.0.2.10"
 
 [tls]
+# The pin changes when the board is reflashed or gets a new cert. Stock firmware
+# images share one key, so upload a per-board cert for a pin that identifies the board.
 # Required for https://: the board key, as curl --pinnedpubkey. Compute it with
 # openssl s_client -connect IP:443 </dev/null | openssl x509 -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64
 pin_sha256 = "sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
@@ -24,6 +27,7 @@ off_guard = ["/usr/local/bin/shelf-may-power-off"]
 # guard_timeout_secs = 30
 
 [smart]
+# Per shelf: list only the drives in this board's shelf.
 # Whole drives only (partition links are skipped). Only the last path component may use * and ?.
 devices = ["/dev/disk/by-id/ata-*"]
 # smartctl = "/usr/sbin/smartctl"

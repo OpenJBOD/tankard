@@ -31,4 +31,4 @@ A host-side daemon and CLI for [OpenJBOD](https://github.com/OpenJBOD) boards ru
 - A powered-off shelf skips smartctl and reports mode `unpowered` with the `min_percent` target.
 - Settings writes post the whole `environment` block as read, because the firmware replaces the block it is given. `fan release` is idempotent and confirms by reading back.
 - sd_notify is about 40 lines on std's `UnixDatagram`, and logging uses std only, to keep the dependency tree small. Dependencies are permissive-licence only (`deny.toml`).
-- Tests run the real binary against tank-mock and compare metrics to a golden file. The mock serves plain HTTP only, so the HTTPS path is untested.
+- Tests run the real binary against tank-mock and compare metrics to a golden file. The mock serves plain HTTP only; `tests/tls.rs` covers the HTTPS path with 7 tests.

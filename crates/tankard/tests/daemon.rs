@@ -97,6 +97,31 @@ fn fan_endpoint_failure_omits_tach_valid_only() {
 }
 
 #[test]
+fn firmware_info_is_exported() {
+    let r = Rig::new("a", "tok-a");
+    r.drive("ata-D1", Some(&Rig::temp_json(30)));
+    let d = r.spawn_daemon();
+    let t = r.wait_prom(15, |t| t.contains("openjbod_info"));
+    kill(d);
+    assert!(
+        t.contains("openjbod_info{tank=\"a\",firmware_version=\"0.0.0\"} 1"),
+        "{t}"
+    );
+}
+
+#[test]
+fn info_failure_omits_the_gauge_only() {
+    let r = Rig::new("a", "tok-a");
+    r.drive("ata-D1", Some(&Rig::temp_json(30)));
+    r.mock.set_info_fail(true);
+    let d = r.spawn_daemon();
+    let t = r.wait_prom(15, |t| t.contains("tankard_fan_target_percent"));
+    kill(d);
+    assert_eq!(series(&t, "tankard_up").as_deref(), Some("1"));
+    assert!(!t.contains("openjbod_info"), "{t}");
+}
+
+#[test]
 fn unknown_drive_goes_hot() {
     let r = Rig::new("a", "tok-a");
     r.drive("ata-D1", Some(&Rig::temp_json(30)));

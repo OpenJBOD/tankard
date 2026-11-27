@@ -34,6 +34,7 @@ pub struct Daemon<'a> {
     prev_uptime: Option<u64>,
     reboots_seen: u64,
     board_ok: Option<bool>,
+    firmware: Option<String>,
 }
 
 fn log(level: u8, msg: &str) {
@@ -67,6 +68,7 @@ impl<'a> Daemon<'a> {
             prev_uptime: None,
             reboots_seen: 0,
             board_ok: None,
+            firmware: None,
         })
     }
 
@@ -88,8 +90,12 @@ impl<'a> Daemon<'a> {
             if fan::board_rebooted(self.prev_uptime, s.uptime) {
                 self.reboots_seen += 1;
                 log(5, "board rebooted");
+                self.firmware = None;
             }
             self.prev_uptime = Some(s.uptime);
+        }
+        if status.is_some() && self.firmware.is_none() {
+            self.firmware = self.client.device_info().ok().map(|i| i.firmware_version);
         }
         let powered = status.as_ref().map(|s| s.power.state == "on");
 
@@ -146,6 +152,7 @@ impl<'a> Daemon<'a> {
             &Snapshot {
                 status: status.as_ref(),
                 tach_valid,
+                firmware: self.firmware.as_deref(),
                 drives: &self.drives,
                 fan: &fan,
                 reboots_seen: self.reboots_seen,

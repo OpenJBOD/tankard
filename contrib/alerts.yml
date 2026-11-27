@@ -1,0 +1,26 @@
+groups:
+  - name: tankard
+    rules:
+      - alert: TankardDown
+        expr: tankard_up == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "tankard cannot reach the board for {{ $labels.tank }}"
+      - alert: TankardStale
+        expr: time() - tankard_last_poll_timestamp_seconds > 300
+        labels: {severity: warning}
+        annotations:
+          summary: "tankard for {{ $labels.tank }} stopped writing its textfile"
+      - alert: FanFault
+        expr: openjbod_fan_fault == 1 and openjbod_fan_tach_valid == 1
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "fan fault on {{ $labels.tank }}"
+      - alert: DriveReadFailing
+        expr: tankard_drive_read_ok == 0
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "smartctl cannot read {{ $labels.device }} on {{ $labels.tank }}"

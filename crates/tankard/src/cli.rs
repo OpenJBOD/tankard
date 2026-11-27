@@ -225,9 +225,13 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, String> {
             let c = client(&cfg)?;
             let deadline = Instant::now() + Duration::from_secs(*timeout);
             loop {
-                if c.power().map_err(|e| e.to_string())?.powered_on {
-                    println!("tank {name}: powered");
-                    break;
+                match c.power() {
+                    Ok(p) if p.powered_on => {
+                        println!("tank {name}: powered");
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => eprintln!("<4>tankard: tank {name}: power read failed: {e}"),
                 }
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {

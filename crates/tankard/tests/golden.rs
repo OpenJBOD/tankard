@@ -28,6 +28,7 @@ fn textfile_matches_golden() {
         &Snapshot {
             status: Some(&status),
             tach_valid: Some(true),
+            firmware: Some("1.0.0-rc"),
             drives: &drives,
             fan: &fan,
             reboots_seen: 1,

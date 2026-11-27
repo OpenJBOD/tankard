@@ -171,6 +171,17 @@ fn wait_powered() {
 }
 
 #[test]
+fn wait_retries_a_failed_power_read() {
+    let r = Rig::new("a", "tok-a");
+    r.mock.set_fail500(true);
+    let mut child = r.command(&["wait", "--timeout", "20"]).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    assert!(child.try_wait().unwrap().is_none());
+    r.mock.set_fail500(false);
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+}
+
+#[test]
 fn wait_sees_power_arrive() {
     let r = Rig::new("a", "tok-a");
     r.mock.set_powered(false);

@@ -137,6 +137,21 @@ fn unknown_drive_goes_hot() {
 }
 
 #[test]
+fn unknown_power_state_is_not_unpowered() {
+    let r = Rig::new("a", "tok-a");
+    r.drive("ata-D1", None);
+    r.mock.set_power_state("sleeping");
+    let d = r.spawn_daemon();
+    let t = r.wait_prom(15, |t| t.contains("tankard_fan_target_percent"));
+    kill(d);
+    assert_eq!(
+        series(&t, "tankard_fan_target_percent").as_deref(),
+        Some("100")
+    );
+    assert!(!t.contains("mode=\"unpowered\""), "{t}");
+}
+
+#[test]
 fn board_down_is_up_zero_and_hot() {
     let r = Rig::new("a", "tok-a");
     r.drive("ata-D1", Some(&Rig::temp_json(30)));

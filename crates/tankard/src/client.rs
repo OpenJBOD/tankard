@@ -60,9 +60,28 @@ pub struct DeviceInfo {
     pub board_revision: String,
 }
 
+/// GET /api/power body: `{"status":"power_status","state":"on"|"off"}`.
+/// Any other state, or a missing one, is a parse error, never "off".
 #[derive(Debug, Deserialize, PartialEq)]
+#[serde(try_from = "RawPower")]
 pub struct PowerState {
     pub powered_on: bool,
+}
+
+#[derive(Deserialize)]
+struct RawPower {
+    state: String,
+}
+
+impl TryFrom<RawPower> for PowerState {
+    type Error = String;
+    fn try_from(r: RawPower) -> Result<Self, String> {
+        match r.state.as_str() {
+            "on" => Ok(Self { powered_on: true }),
+            "off" => Ok(Self { powered_on: false }),
+            o => Err(format!("unknown power state {o:?}")),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -139,17 +158,6 @@ impl std::fmt::Debug for NewToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "NewToken {{ id: {:?}, token: <redacted> }}", self.id)
     }
-}
-
-#[derive(Debug, Deserialize, PartialEq)]
-pub struct Users {
-    pub users: Vec<User>,
-}
-
-#[derive(Debug, Deserialize, PartialEq)]
-pub struct User {
-    pub username: String,
-    pub has_password: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
@@ -299,9 +307,6 @@ impl Client {
     }
     pub fn tokens(&self) -> Res<Vec<TokenMeta>> {
         self.get_json("/api/tokens")
-    }
-    pub fn users(&self) -> Res<Users> {
-        self.get_json("/api/users")
     }
     pub fn settings_backup(&self) -> Res<Vec<u8>> {
         let path = "/api/settings/backup";
@@ -454,5 +459,28 @@ impl Reader {
 
     pub fn fan(&self) -> Res<Fan> {
         self.0.fan()
+    }
+}
+
+#[cfg(test)]
+mod power_tests {
+    use super::PowerState;
+
+    fn parse(s: &str) -> Result<PowerState, serde_json::Error> {
+        serde_json::from_str(s)
+    }
+
+    #[test]
+    fn firmware_bytes_parse() {
+        let off = parse(r#"{"status":"power_status","state":"off"}"#).unwrap();
+        assert!(!off.powered_on);
+        let on = parse(r#"{"status":"power_status","state":"on"}"#).unwrap();
+        assert!(on.powered_on);
+    }
+
+    #[test]
+    fn unknown_or_missing_state_is_an_error() {
+        assert!(parse(r#"{"state":"unknown"}"#).is_err());
+        assert!(parse(r#"{"powered_on":true}"#).is_err());
     }
 }

@@ -26,7 +26,6 @@ fn reads_round_trip() {
     assert_eq!((f.control.mode.as_str(), f.pwm.percent), ("auto", 40));
     assert_eq!(c.calibration().unwrap().state, "idle");
     assert_eq!(c.tokens().unwrap()[0].id, "ab12cd34");
-    assert!(c.users().unwrap().users[0].has_password);
     assert_eq!(c.settings_backup().unwrap(), b"MOCKSETTINGS");
     assert!(
         m.log()
@@ -44,7 +43,6 @@ fn reads_round_trip() {
             "/api/fan",
             "/api/fan/calibrate",
             "/api/tokens",
-            "/api/users",
             "/api/settings/backup"
         ]
     );

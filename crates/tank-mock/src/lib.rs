@@ -69,6 +69,7 @@ struct State {
     token: String,
     opts: Options,
     powered: bool,
+    power_state: Option<String>,
     beacon: bool,
     duty_percent: u8,
     board_temp: f64,
@@ -150,6 +151,7 @@ impl Mock {
             token: token.to_owned(),
             opts,
             powered: true,
+            power_state: None,
             beacon: false,
             duty_percent: 25,
             board_temp: 31.5,
@@ -277,6 +279,11 @@ impl Mock {
 
     pub fn set_powered(&self, on: bool) {
         self.st().powered = on;
+    }
+
+    /// Report this literal state string from `/api/status` and `/api/power`.
+    pub fn set_power_state(&self, state: &str) {
+        self.st().power_state = Some(state.to_owned());
     }
 
     pub fn powered(&self) -> bool {
@@ -487,7 +494,7 @@ fn route(s: &mut State, method: &str, path: &str, body: &str, raw: &[u8], ctype:
                     "rp2040": {"temperature": 36.3, "valid": true}},
                 "fan": {"valid": true, "rpm": 1200, "speed_percent": duty, "fault": false},
                 "device": {"serial": "MOCK0000", "version": "0.0.0", "board_revision": "mock", "hostname": "tank-mock"},
-                "power": {"state": if s.powered { "on" } else { "off" }, "on_boot": false},
+                "power": {"state": power_state(s), "on_boot": false},
                 "beacon": s.beacon
             }),
         ),
@@ -499,7 +506,10 @@ fn route(s: &mut State, method: &str, path: &str, body: &str, raw: &[u8], ctype:
                 "bootloader_version": 1, "board_revision": "mock", "mac_address": "00:00:00:00:00:00"
             }),
         ),
-        ("GET", "/api/power") => js(200, json!({"powered_on": s.powered})),
+        ("GET", "/api/power") => js(
+            200,
+            json!({"status": "power_status", "state": power_state(s)}),
+        ),
         ("GET" | "POST", "/api/power/on" | "/api/power/off") => {
             if method == "GET" && s.opts.power_post_only {
                 return js(405, json!({"status": "method_not_allowed"}));
@@ -621,10 +631,6 @@ fn route(s: &mut State, method: &str, path: &str, body: &str, raw: &[u8], ctype:
             s.admin.push(Admin::TokenDelete { id });
             js(200, json!({"success": true}))
         }
-        ("GET", "/api/users") => js(
-            200,
-            json!({"users": [{"username": "admin", "has_password": true}]}),
-        ),
         ("POST", "/api/users") => {
             let Some(v) = json_body() else {
                 return bad();
@@ -670,4 +676,10 @@ fn route(s: &mut State, method: &str, path: &str, body: &str, raw: &[u8], ctype:
         }
         _ => js(404, json!({"status": "not_found"})),
     }
+}
+
+fn power_state(s: &State) -> String {
+    s.power_state
+        .clone()
+        .unwrap_or_else(|| if s.powered { "on" } else { "off" }.to_owned())
 }

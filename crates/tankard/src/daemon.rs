@@ -97,7 +97,12 @@ impl<'a> Daemon<'a> {
         if status.is_some() && self.firmware.is_none() {
             self.firmware = self.client.device_info().ok().map(|i| i.firmware_version);
         }
-        let powered = status.as_ref().map(|s| s.power.state == "on");
+        // An unrecognised state is unknown (None), like a failed read: never off.
+        let powered = status.as_ref().and_then(|s| match s.power.state.as_str() {
+            "on" => Some(true),
+            "off" => Some(false),
+            _ => None,
+        });
 
         if powered == Some(false) {
             self.drives.clear();

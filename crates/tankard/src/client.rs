@@ -1,10 +1,8 @@
-//! Typed Tank API client. Bearer token only, never cookies.
-//!
-//! Types are lenient on unknown fields (serde ignores them) and strict on the
-//! fields tankard reads. M0 wires `GET /api/status`; the rest of api.md lands
-//! in v0.1.
+//! Typed Tank API client. Bearer token only, no cookies. Types ignore unknown
+//! fields; the settings `environment` block keeps them so a write echoes what it read.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::time::Duration;
 
 #[derive(Debug)]
@@ -17,13 +15,18 @@ impl std::fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
+type Res<T> = Result<T, Error>;
+
+const FAST: Duration = Duration::from_secs(10);
+const SLOW: Duration = Duration::from_secs(120);
+
 #[derive(Debug, Deserialize, PartialEq)]
 pub struct Status {
-    /// Milliseconds since the board booted.
     pub uptime: u64,
     pub temperature: StatusTemp,
     pub fan: StatusFan,
     pub power: StatusPower,
+    pub beacon: bool,
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -45,52 +48,393 @@ pub struct StatusPower {
     pub state: String,
 }
 
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct DeviceInfo {
+    pub serial: String,
+    pub version: String,
+    pub firmware_version: String,
+    pub board_revision: String,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct PowerState {
+    pub powered_on: bool,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct PowerReply {
+    pub status: String,
+    pub result: String,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct Sensor {
+    pub temperature: f64,
+    pub valid: bool,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct Temp {
+    pub active_source: String,
+    pub active_temperature: f64,
+    pub ds18b20: Sensor,
+    pub ds18b20_ext: Option<Sensor>,
+    pub rp2040: Option<Sensor>,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct Fan {
+    pub pwm: FanPwm,
+    pub fan: FanTach,
+    pub control: FanControl,
+    pub initialized: bool,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct FanPwm {
+    pub percent: u8,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct FanTach {
+    pub rpm: u32,
+    pub tach_valid: bool,
+    pub fault: bool,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct FanControl {
+    pub mode: String,
+    pub target_percent: u8,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct Calibration {
+    pub state: String,
+    pub progress_percent: u8,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct StatusReply {
+    pub status: String,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct TokenMeta {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Deserialize)]
+pub struct NewToken {
+    pub id: String,
+    pub token: String,
+}
+
+impl std::fmt::Debug for NewToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "NewToken {{ id: {:?}, token: <redacted> }}", self.id)
+    }
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct Users {
+    pub users: Vec<User>,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+pub struct User {
+    pub username: String,
+    pub has_password: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct CurvePoint {
+    pub temperature: f64,
+    pub fan_percent: u8,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct Environment {
+    pub use_external_fan_control: bool,
+    pub fan_curve: Vec<CurvePoint>,
+    #[serde(flatten)]
+    pub other: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+pub struct Settings {
+    pub environment: Environment,
+    #[serde(flatten)]
+    pub rest: Map<String, Value>,
+}
+
+impl Environment {
+    pub fn curve_points(&self) -> Vec<(f64, f64)> {
+        let mut p: Vec<_> = self
+            .fan_curve
+            .iter()
+            .map(|c| (c.temperature, f64::from(c.fan_percent)))
+            .collect();
+        p.sort_by(|a, b| a.0.total_cmp(&b.0));
+        p
+    }
+}
+
 pub struct Client {
     base: String,
     token: String,
-    agent: ureq::Agent,
+    fast: ureq::Agent,
+    slow: ureq::Agent,
+}
+
+/// Never prints the token.
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Client {{ base: {:?}, token: <redacted> }}", self.base)
+    }
+}
+
+fn agent(t: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(t))
+        .build()
+        .into()
 }
 
 impl Client {
-    /// `insecure_http` must be true to talk plain HTTP. Certificate pinning
-    /// lands in v0.1; a pin is refused here rather than silently ignored.
-    pub fn new(
-        base: &str,
-        token: &str,
-        insecure_http: bool,
-        pin_sha256: Option<&str>,
-    ) -> Result<Client, Error> {
+    /// `insecure_http` must be true to talk plain HTTP. Certificate pinning is not implemented.
+    pub fn new(base: &str, token: &str, insecure_http: bool) -> Res<Client> {
         if base.starts_with("http://") && !insecure_http {
             return Err(Error("plain http needs tls.insecure_http = true".into()));
         }
-        if pin_sha256.is_some() {
-            return Err(Error("tls.pin_sha256 is not implemented yet".into()));
-        }
-        let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(10)))
-            .build()
-            .into();
         Ok(Client {
             base: base.trim_end_matches('/').to_owned(),
             token: token.trim().to_owned(),
-            agent,
+            fast: agent(FAST),
+            slow: agent(SLOW),
         })
     }
 
-    fn get(&self, path: &str) -> Result<String, Error> {
-        let mut resp = self
-            .agent
-            .get(format!("{}{path}", self.base))
-            .header("Authorization", format!("Bearer {}", self.token))
-            .call()
-            .map_err(|e| Error(format!("GET {path}: {e}")))?;
+    fn auth(&self) -> String {
+        format!("Bearer {}", self.token)
+    }
+
+    fn done(path: &str, r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Res<String> {
+        let mut resp = r.map_err(|e| Error(format!("{path}: {e}")))?;
         resp.body_mut()
             .read_to_string()
+            .map_err(|e| Error(format!("{path}: {e}")))
+    }
+
+    fn get(&self, path: &str) -> Res<String> {
+        let r = self
+            .fast
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth())
+            .call();
+        Self::done(&format!("GET {path}"), r)
+    }
+
+    fn post(&self, path: &str, ctype: &str, body: &[u8], slow: bool) -> Res<String> {
+        let a = if slow { &self.slow } else { &self.fast };
+        let r = a
+            .post(format!("{}{path}", self.base))
+            .header("Authorization", self.auth())
+            .header("Content-Type", ctype)
+            .send(body);
+        Self::done(&format!("POST {path}"), r)
+    }
+
+    fn get_json<T: for<'a> Deserialize<'a>>(&self, path: &str) -> Res<T> {
+        let body = self.get(path)?;
+        serde_json::from_str(&body).map_err(|e| Error(format!("GET {path}: {e}")))
+    }
+
+    fn post_json<T: for<'a> Deserialize<'a>>(&self, path: &str, body: &Value) -> Res<T> {
+        let text = self.post(path, "application/json", body.to_string().as_bytes(), false)?;
+        serde_json::from_str(&text).map_err(|e| Error(format!("POST {path}: {e}")))
+    }
+
+    fn post_form<T: for<'a> Deserialize<'a>>(&self, path: &str, form: &str) -> Res<T> {
+        let text = self.post(
+            path,
+            "application/x-www-form-urlencoded",
+            form.as_bytes(),
+            false,
+        )?;
+        serde_json::from_str(&text).map_err(|e| Error(format!("POST {path}: {e}")))
+    }
+
+    pub fn status(&self) -> Res<Status> {
+        self.get_json("/api/status")
+    }
+    pub fn device_info(&self) -> Res<DeviceInfo> {
+        self.get_json("/api/device_info")
+    }
+    pub fn power(&self) -> Res<PowerState> {
+        self.get_json("/api/power")
+    }
+    pub fn temp(&self) -> Res<Temp> {
+        self.get_json("/api/temp")
+    }
+    pub fn fan(&self) -> Res<Fan> {
+        self.get_json("/api/fan")
+    }
+    pub fn calibration(&self) -> Res<Calibration> {
+        self.get_json("/api/fan/calibrate")
+    }
+    pub fn settings(&self) -> Res<Settings> {
+        self.get_json("/api/settings")
+    }
+    pub fn tokens(&self) -> Res<Vec<TokenMeta>> {
+        self.get_json("/api/tokens")
+    }
+    pub fn users(&self) -> Res<Users> {
+        self.get_json("/api/users")
+    }
+    pub fn settings_backup(&self) -> Res<Vec<u8>> {
+        let path = "/api/settings/backup";
+        let mut r = self
+            .fast
+            .get(format!("{}{path}", self.base))
+            .header("Authorization", self.auth())
+            .call()
+            .map_err(|e| Error(format!("GET {path}: {e}")))?;
+        r.body_mut()
+            .read_to_vec()
             .map_err(|e| Error(format!("GET {path}: {e}")))
     }
 
-    pub fn status(&self) -> Result<Status, Error> {
-        let body = self.get("/api/status")?;
-        serde_json::from_str(&body).map_err(|e| Error(format!("GET /api/status: {e}")))
+    // Writes. Power always uses POST, which the board accepts.
+
+    pub fn set_power(&self, on: bool) -> Res<PowerReply> {
+        let p = if on {
+            "/api/power/on"
+        } else {
+            "/api/power/off"
+        };
+        let text = self.post(p, "application/json", b"", false)?;
+        serde_json::from_str(&text).map_err(|e| Error(format!("POST {p}: {e}")))
+    }
+    pub fn set_beacon(&self, on: bool) -> Res<()> {
+        self.post(
+            "/api/led",
+            "application/json",
+            serde_json::json!({ "beacon": on }).to_string().as_bytes(),
+            false,
+        )
+        .map(|_| ())
+    }
+    pub fn fan_set(&self, percent: u8) -> Res<StatusReply> {
+        self.post_form("/api/fan/set", &format!("percent={percent}"))
+    }
+    pub fn fan_calibrate(&self, action: &str) -> Res<StatusReply> {
+        self.post_form("/api/fan/calibrate", &format!("action={action}"))
+    }
+    pub fn post_environment(&self, env: &Environment) -> Res<()> {
+        self.post_json::<StatusReply>("/api/settings", &serde_json::json!({ "environment": env }))
+            .map(|_| ())
+    }
+    pub fn create_token(&self, label: &str) -> Res<NewToken> {
+        self.post_json("/api/tokens", &serde_json::json!({ "label": label }))
+    }
+    pub fn delete_token(&self, id: &str) -> Res<()> {
+        let path = "/api/tokens";
+        let r = self
+            .fast
+            .delete(format!("{}{path}", self.base))
+            .header("Authorization", self.auth())
+            .header("Content-Type", "application/json")
+            .force_send_body()
+            .send(serde_json::json!({ "id": id }).to_string().as_bytes());
+        Self::done("DELETE /api/tokens", r).map(|_| ())
+    }
+    pub fn user_action(&self, action: &str, username: &str, password: Option<&str>) -> Res<()> {
+        let mut b = serde_json::json!({ "action": action, "username": username });
+        if let Some(p) = password {
+            b["password"] = Value::String(p.to_owned());
+        }
+        self.post(
+            "/api/users",
+            "application/json",
+            b.to_string().as_bytes(),
+            false,
+        )
+        .map(|_| ())
+    }
+    pub fn settings_restore(&self, settings_dat: &[u8]) -> Res<()> {
+        self.post(
+            "/api/settings/restore",
+            "application/octet-stream",
+            settings_dat,
+            true,
+        )
+        .map(|_| ())
+    }
+    pub fn firmware_upload(&self, image: &[u8]) -> Res<()> {
+        self.post("/api/firmware", "application/octet-stream", image, true)
+            .map(|_| ())
+    }
+    pub fn certificates_upload(&self, cert_der: &[u8], key_der: &[u8]) -> Res<()> {
+        let b = "tankard-form-boundary";
+        let mut body = Vec::new();
+        for (name, data) in [("certificate", cert_der), ("private_key", key_der)] {
+            body.extend_from_slice(
+                format!("--{b}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{name}.der\"\r\nContent-Type: application/octet-stream\r\n\r\n")
+                    .as_bytes(),
+            );
+            body.extend_from_slice(data);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{b}--\r\n").as_bytes());
+        self.post(
+            "/api/certificates/upload",
+            &format!("multipart/form-data; boundary={b}"),
+            &body,
+            false,
+        )
+        .map(|_| ())
+    }
+
+    /// Idempotent. Posts the whole `environment` block (a partial post would
+    /// clobber other fields); true when it changed something.
+    pub fn fan_release(&self) -> Res<bool> {
+        let mut env = self.settings()?.environment;
+        if !env.use_external_fan_control {
+            return Ok(false);
+        }
+        env.use_external_fan_control = false;
+        self.post_environment(&env)?;
+        if self.settings()?.environment.use_external_fan_control {
+            return Err(Error("fan release did not take effect".into()));
+        }
+        Ok(true)
+    }
+}
+
+/// Read-only view of the board. The daemon holds this, so a write call there fails to compile.
+///
+/// ```compile_fail,E0599
+/// let r = tankard::client::Reader::new("http://x", "t", true).unwrap();
+/// r.set_power(true);
+/// ```
+pub struct Reader(Client);
+
+impl Reader {
+    pub fn new(base: &str, token: &str, insecure_http: bool) -> Res<Reader> {
+        Client::new(base, token, insecure_http).map(Reader)
+    }
+
+    pub fn status(&self) -> Res<Status> {
+        self.0.status()
+    }
+
+    pub fn temp(&self) -> Res<Temp> {
+        self.0.temp()
+    }
+
+    pub fn settings(&self) -> Res<Settings> {
+        self.0.settings()
     }
 }

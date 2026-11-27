@@ -2,7 +2,6 @@
 
 use std::io;
 
-/// Send one notification line (for example `READY=1` or `WATCHDOG=1`).
 #[cfg(unix)]
 pub fn notify(msg: &str) -> io::Result<()> {
     match std::env::var("NOTIFY_SOCKET") {
@@ -11,12 +10,6 @@ pub fn notify(msg: &str) -> io::Result<()> {
     }
 }
 
-#[cfg(not(unix))]
-pub fn notify(_msg: &str) -> io::Result<()> {
-    Ok(())
-}
-
-/// Send to an explicit socket path. A leading `@` is an abstract socket.
 #[cfg(unix)]
 pub fn notify_to(path: &str, msg: &str) -> io::Result<()> {
     use std::os::unix::net::UnixDatagram;

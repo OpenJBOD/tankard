@@ -1,7 +1,5 @@
-//! Per-instance TOML config: `/etc/tankard/<name>.toml`, or `-c <path>`.
-//!
-//! Keys that guard hardware or data are required: an absent key is an error,
-//! never a silent default. Unknown keys are errors too, so typos surface.
+//! Per-instance TOML config. Keys that guard hardware or data are required;
+//! unknown keys are errors.
 
 use serde::Deserialize;
 use std::net::IpAddr;
@@ -11,9 +9,13 @@ use std::path::{Path, PathBuf};
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub tank: TankSection,
+    #[serde(default)]
     pub tls: TlsSection,
     pub metrics: MetricsSection,
+    #[serde(default)]
     pub power: PowerSection,
+    pub smart: SmartSection,
+    pub fan: FanSection,
 }
 
 #[derive(Debug, Deserialize)]
@@ -23,28 +25,67 @@ pub struct TankSection {
     pub url: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TlsSection {
-    /// SPKI sha256 pin (hex). Enforced from v0.1; accepted and validated now.
-    pub pin_sha256: Option<String>,
-    /// Plain HTTP needs this set to true, explicitly.
+    #[serde(default)]
     pub insecure_http: bool,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MetricsSection {
-    /// Directory the textfile collector reads. The file is `tankard-<name>.prom`.
     pub dir: PathBuf,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PowerSection {
-    /// argv run before any power-off. Exit 0 within `guard_timeout_secs` allows it.
-    pub off_guard: Vec<String>,
+    /// Absent means `power off` is always refused.
+    pub off_guard: Option<Vec<String>>,
+    #[serde(default = "default_guard_timeout")]
     pub guard_timeout_secs: u64,
+}
+
+impl Default for PowerSection {
+    fn default() -> Self {
+        PowerSection {
+            off_guard: None,
+            guard_timeout_secs: default_guard_timeout(),
+        }
+    }
+}
+
+fn default_guard_timeout() -> u64 {
+    30
+}
+fn default_smartctl() -> String {
+    "/usr/sbin/smartctl".into()
+}
+fn default_smart_timeout() -> u64 {
+    15
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SmartSection {
+    /// Absolute path of smartctl (a unit has no useful PATH).
+    #[serde(default = "default_smartctl")]
+    pub smartctl: String,
+    /// Patterns for whole drives, for example `/dev/disk/by-id/ata-*`. Only the
+    /// last path component may use `*` and `?`.
+    pub devices: Vec<String>,
+    #[serde(default = "default_smart_timeout")]
+    pub timeout_secs: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FanSection {
+    pub curve: Vec<[f64; 2]>,
+    pub min_percent: u8,
+    pub hysteresis_c: f64,
+    pub max_drop_percent: u8,
 }
 
 #[derive(Debug)]
@@ -65,7 +106,6 @@ pub fn valid_name(name: &str) -> bool {
         && c.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-')
 }
 
-/// Default config path for an instance name.
 pub fn default_path(name: &str) -> PathBuf {
     PathBuf::from(format!("/etc/tankard/{name}.toml"))
 }
@@ -90,28 +130,49 @@ impl Config {
                 "tank.url must be https://, or http:// with tls.insecure_http = true".into(),
             ));
         }
-        if let Some(p) = &self.tls.pin_sha256
-            && !(p.len() == 64 && p.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
-            return Err(ConfigError(
-                "tls.pin_sha256 must be 64 hex characters".into(),
-            ));
-        }
-        if self.power.off_guard.is_empty() || self.power.off_guard[0].is_empty() {
-            return Err(ConfigError(
-                "power.off_guard must be a non-empty argv array".into(),
-            ));
+        if let Some(g) = &self.power.off_guard {
+            if g.is_empty() || g[0].is_empty() {
+                return Err(ConfigError(
+                    "power.off_guard must be a non-empty argv array".into(),
+                ));
+            }
+            if !std::path::Path::new(&g[0]).is_absolute() {
+                return Err(ConfigError(
+                    "power.off_guard[0] must be an absolute path (no PATH lookup)".into(),
+                ));
+            }
         }
         if self.power.guard_timeout_secs == 0 {
             return Err(ConfigError(
                 "power.guard_timeout_secs must be greater than 0".into(),
             ));
         }
+        self.fan_curve().map_err(ConfigError)?;
+        if self.fan.min_percent > 100
+            || !self.fan.hysteresis_c.is_finite()
+            || self.fan.hysteresis_c < 0.0
+        {
+            return Err(ConfigError(
+                "fan.min_percent or fan.hysteresis_c out of range".into(),
+            ));
+        }
+        if self.smart.devices.is_empty() || self.smart.timeout_secs == 0 {
+            return Err(ConfigError(
+                "smart.devices must be non-empty and smart.timeout_secs above 0".into(),
+            ));
+        }
+        if !self.smart.smartctl.starts_with('/') {
+            return Err(ConfigError(
+                "smart.smartctl must be an absolute path".into(),
+            ));
+        }
         self.board_ip().map(|_| ())
     }
 
-    /// The board's IP, taken from `tank.url`. systemd's `IPAddressAllow=` takes
-    /// addresses, not names, so the URL host must be an IP literal.
+    pub fn fan_curve(&self) -> Result<crate::fan::Curve, String> {
+        crate::fan::Curve::new(self.fan.curve.iter().map(|p| (p[0], p[1])).collect())
+    }
+
     pub fn board_ip(&self) -> Result<IpAddr, ConfigError> {
         let rest = self.tank.url.split_once("://").map_or("", |(_, r)| r);
         let authority = rest.split(['/', '?']).next().unwrap_or("");
@@ -127,8 +188,6 @@ impl Config {
         })
     }
 
-    /// The systemd drop-in the host installs as
-    /// `/etc/systemd/system/tankard@<name>.service.d/host.conf`.
     pub fn dropin(&self) -> String {
         format!(
             "[Service]\nIPAddressAllow={}\nReadWritePaths={}\n",
@@ -152,6 +211,15 @@ dir = "/var/lib/metrics"
 [power]
 off_guard = ["/bin/true"]
 guard_timeout_secs = 30
+[smart]
+smartctl = "/usr/sbin/smartctl"
+devices = ["/dev/disk/by-id/ata-*"]
+timeout_secs = 15
+[fan]
+curve = [[30.0, 20.0], [40.0, 40.0], [50.0, 100.0]]
+min_percent = 20
+hysteresis_c = 2.0
+max_drop_percent = 5
 "#;
 
     #[test]
@@ -164,9 +232,79 @@ guard_timeout_secs = 30
     }
 
     #[test]
-    fn absent_guard_is_an_error() {
-        let bad = GOOD.replace("off_guard = [\"/bin/true\"]\n", "");
-        assert!(Config::parse(&bad).is_err());
+    fn absent_guard_loads_with_no_guard() {
+        let c = Config::parse(&GOOD.replace("off_guard = [\"/bin/true\"]\n", "")).unwrap();
+        assert!(c.power.off_guard.is_none());
+    }
+
+    #[test]
+    fn empty_guard_is_an_error() {
+        assert!(Config::parse(&GOOD.replace("[\"/bin/true\"]", "[]")).is_err());
+    }
+
+    const MINIMAL: &str = r#"
+[tank]
+url = "https://192.0.2.10"
+[metrics]
+dir = "/var/lib/metrics"
+[smart]
+devices = ["/dev/disk/by-id/ata-*"]
+[fan]
+curve = [[30.0, 20.0], [50.0, 100.0]]
+min_percent = 20
+hysteresis_c = 2.0
+max_drop_percent = 5
+"#;
+
+    #[test]
+    fn minimal_config_takes_the_defaults() {
+        let c = Config::parse(MINIMAL).unwrap();
+        assert!(!c.tls.insecure_http);
+        assert!(c.power.off_guard.is_none());
+        assert_eq!(c.power.guard_timeout_secs, 30);
+        assert_eq!(c.smart.smartctl, "/usr/sbin/smartctl");
+        assert_eq!(c.smart.timeout_secs, 15);
+    }
+
+    #[test]
+    fn minimal_http_url_is_rejected() {
+        assert!(Config::parse(&MINIMAL.replace("https://", "http://")).is_err());
+    }
+
+    #[test]
+    fn required_keys_stay_required() {
+        for gone in [
+            "url = \"https://192.0.2.10\"\n",
+            "dir = \"/var/lib/metrics\"\n",
+            "devices = [\"/dev/disk/by-id/ata-*\"]\n",
+            "curve = [[30.0, 20.0], [50.0, 100.0]]\n",
+            "min_percent = 20\n",
+            "hysteresis_c = 2.0\n",
+            "max_drop_percent = 5\n",
+        ] {
+            assert!(Config::parse(&MINIMAL.replace(gone, "")).is_err(), "{gone}");
+        }
+    }
+
+    #[test]
+    fn fan_mode_is_an_unknown_field() {
+        let e =
+            Config::parse(&MINIMAL.replace("[fan]\n", "[fan]\nmode = \"shadow\"\n")).unwrap_err();
+        assert!(e.to_string().contains("unknown field `mode`"), "{e}");
+    }
+
+    #[test]
+    fn unknown_keys_are_errors() {
+        assert!(Config::parse(&MINIMAL.replace("[metrics]\n", "[metrics]\nbogus = 1\n")).is_err());
+        assert!(Config::parse(&format!("{MINIMAL}[extra]\nx = 1\n")).is_err());
+    }
+
+    #[test]
+    fn relative_guard_is_an_error() {
+        for g in ["true", "./guard", "bin/true"] {
+            let bad = GOOD.replace("\"/bin/true\"", &format!("\"{g}\""));
+            assert!(Config::parse(&bad).is_err(), "{g}");
+        }
     }
 
     #[test]
@@ -179,6 +317,33 @@ guard_timeout_secs = 30
     fn hostname_is_rejected() {
         let bad = GOOD.replace("192.0.2.10", "tank.example");
         assert!(Config::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn fan_must_be_monotonic() {
+        assert!(Config::parse(&GOOD.replace("[40.0, 40.0]", "[40.0, 10.0]")).is_err());
+        assert!(
+            Config::parse(&GOOD.replace("devices = [\"/dev/disk/by-id/ata-*\"]", "devices = []"))
+                .is_err()
+        );
+        assert!(Config::parse(&GOOD.replace("min_percent = 20\n", "")).is_err());
+    }
+
+    #[test]
+    fn pin_sha256_is_an_unknown_field() {
+        let pin = format!("[tls]\npin_sha256 = \"{}\"\n", "a".repeat(64));
+        let e = Config::parse(&GOOD.replace("[tls]\n", &pin)).unwrap_err();
+        assert!(e.to_string().contains("unknown field `pin_sha256`"), "{e}");
+    }
+
+    #[test]
+    fn example_config_parses() {
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../contrib/tankard.example.toml"
+        ))
+        .unwrap();
+        Config::parse(&text).unwrap();
     }
 
     #[test]

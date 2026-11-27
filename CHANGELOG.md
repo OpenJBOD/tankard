@@ -1,4 +1,4 @@
 # Changelog
 
 ## Unreleased
-- Milestone 0 skeleton: workspace, status client, tank-mock, systemd template and target.
+- v0.1: typed client, CLI one-shots (`status`, `temp`, `fan`, `power`, `led`, `check-config`, `wait`), guarded `power off`, `fan release`, the daemon (board and smartctl polling, atomic textfile metrics, shadow fan loop, sd_notify), config validation, systemd template, and tank-mock.

@@ -1,48 +1,158 @@
 //! Prometheus textfile output, one file per instance, label `tank="<name>"`
-//! on every series. Writes are atomic (temp file plus rename).
+//! on every series. Writes are atomic: a temp file in the same directory,
+//! synced, then renamed over the target.
 
 use crate::client::Status;
-use std::io;
+use crate::smart::Reading;
+use std::io::{self, Write};
 use std::path::Path;
 
-/// Render the textfile body. `now` is unix seconds, `status` is None when the
-/// board could not be read.
-pub fn render(tank: &str, now: u64, status: Option<&Status>) -> String {
-    let mut o = String::new();
-    let mut g = |name: &str, help: &str, val: String| {
-        o.push_str(&format!(
-            "# HELP {name} {help}\n# TYPE {name} gauge\n{name}{{tank=\"{tank}\"}} {val}\n"
-        ));
+/// What the fan loop concluded this round (shadow: nothing was written).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FanShadow {
+    /// Per-drive input in Celsius (standby shown as the cool value); unknown
+    /// drives are absent.
+    pub inputs: Vec<(String, f64)>,
+    pub target_percent: u8,
+    pub mode: &'static str,
+}
+
+pub struct Snapshot<'a> {
+    pub status: Option<&'a Status>,
+    pub drives: &'a [(String, Reading)],
+    pub fan: &'a FanShadow,
+    /// Uptime regressions seen since tankard started.
+    pub reboots_seen: u64,
+}
+
+fn esc(v: &str) -> String {
+    v.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+struct Out<'a> {
+    tank: &'a str,
+    s: String,
+}
+
+impl Out<'_> {
+    /// One metric family. `series` is `(extra labels, value)`.
+    fn family(&mut self, name: &str, kind: &str, help: &str, series: &[(String, String)]) {
+        if series.is_empty() {
+            return;
+        }
+        self.s
+            .push_str(&format!("# HELP {name} {help}\n# TYPE {name} {kind}\n"));
+        for (extra, val) in series {
+            self.s.push_str(&format!(
+                "{name}{{tank=\"{}\"{extra}}} {val}\n",
+                esc(self.tank)
+            ));
+        }
+    }
+    fn gauge(&mut self, name: &str, help: &str, val: impl ToString) {
+        self.family(name, "gauge", help, &[(String::new(), val.to_string())]);
+    }
+}
+
+fn dev(d: &str) -> String {
+    format!(",device=\"{}\"", esc(d))
+}
+
+/// Render the textfile body. `now` is unix seconds.
+pub fn render(tank: &str, now: u64, snap: &Snapshot) -> String {
+    let mut o = Out {
+        tank,
+        s: String::new(),
     };
-    g(
-        "openjbod_up",
+    o.gauge(
+        "tankard_up",
         "1 when the last poll of the board succeeded.",
-        u8::from(status.is_some()).to_string(),
+        u8::from(snap.status.is_some()),
     );
-    g(
-        "openjbod_last_poll_timestamp_seconds",
+    o.gauge(
+        "tankard_last_poll_timestamp_seconds",
         "Unix time of the last poll attempt.",
-        now.to_string(),
+        now,
     );
-    if let Some(s) = status {
-        g(
-            "openjbod_uptime_seconds",
-            "Board uptime.",
-            (s.uptime / 1000).to_string(),
+    if let Some(s) = snap.status {
+        o.gauge("openjbod_uptime_seconds", "Board uptime.", s.uptime / 1000);
+        o.gauge("openjbod_fan_rpm", "Fan speed.", s.fan.rpm);
+        o.gauge("openjbod_fan_percent", "Fan duty.", s.fan.speed_percent);
+        o.gauge(
+            "openjbod_fan_fault",
+            "1 when the fan reports a fault.",
+            u8::from(s.fan.fault),
         );
-        g("openjbod_fan_rpm", "Fan speed.", s.fan.rpm.to_string());
-        g(
-            "openjbod_fan_percent",
-            "Fan duty.",
-            s.fan.speed_percent.to_string(),
-        );
-        g(
+        o.gauge(
             "openjbod_powered",
             "1 when the shelf is powered on.",
-            u8::from(s.power.state == "on").to_string(),
+            u8::from(s.power.state == "on"),
         );
     }
-    o
+    let temps: Vec<_> = snap
+        .drives
+        .iter()
+        .filter_map(|(d, r)| match r {
+            Reading::Celsius(c) => Some((dev(d), c.to_string())),
+            _ => None,
+        })
+        .collect();
+    o.family(
+        "tankard_drive_temp_celsius",
+        "gauge",
+        "Drive temperature from smartctl.",
+        &temps,
+    );
+    let flag = |f: fn(&Reading) -> bool| -> Vec<(String, String)> {
+        snap.drives
+            .iter()
+            .map(|(d, r)| (dev(d), u8::from(f(r)).to_string()))
+            .collect()
+    };
+    o.family(
+        "tankard_drive_standby",
+        "gauge",
+        "1 when the drive is in standby (not read, counted as cool).",
+        &flag(|r| *r == Reading::Standby),
+    );
+    o.family(
+        "tankard_drive_read_ok",
+        "gauge",
+        "1 when smartctl gave a usable answer (a temperature or standby).",
+        &flag(|r| *r != Reading::Unknown),
+    );
+    let f = snap.fan;
+    let inputs: Vec<_> = f
+        .inputs
+        .iter()
+        .map(|(d, c)| (dev(d), c.to_string()))
+        .collect();
+    o.family(
+        "tankard_fan_input_celsius",
+        "gauge",
+        "Per-drive input to the fan loop; standby is shown as the cool value.",
+        &inputs,
+    );
+    o.gauge(
+        "tankard_fan_target_percent",
+        "Duty the fan loop computes. Shadow mode: never written to the board.",
+        f.target_percent,
+    );
+    o.family(
+        "tankard_fan_mode",
+        "gauge",
+        "Fan loop mode.",
+        &[(format!(",mode=\"{}\"", f.mode), "1".into())],
+    );
+    o.family(
+        "tankard_board_reboots_seen_total",
+        "counter",
+        "Board reboots seen (uptime went backwards) since tankard started.",
+        &[(String::new(), snap.reboots_seen.to_string())],
+    );
+    o.s
 }
 
 /// File name for an instance inside the textfile directory.
@@ -54,7 +164,10 @@ pub fn file_name(tank: &str) -> String {
 pub fn write(dir: &Path, tank: &str, body: &str) -> io::Result<()> {
     let name = file_name(tank);
     let tmp = dir.join(format!(".{name}.tmp"));
-    std::fs::write(&tmp, body)?;
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(body.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
     std::fs::rename(&tmp, dir.join(name))
 }
 
@@ -62,11 +175,26 @@ pub fn write(dir: &Path, tank: &str, body: &str) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    static DUMMY: FanShadow = FanShadow {
+        inputs: Vec::new(),
+        target_percent: 100,
+        mode: "shadow",
+    };
+
+    fn none() -> Snapshot<'static> {
+        Snapshot {
+            status: None,
+            drives: &[],
+            fan: &DUMMY,
+            reboots_seen: 0,
+        }
+    }
+
     #[test]
     fn down_board_has_up_zero_and_label() {
-        let out = render("shelf-a", 100, None);
-        assert!(out.contains("openjbod_up{tank=\"shelf-a\"} 0\n"));
-        assert!(out.contains("openjbod_last_poll_timestamp_seconds{tank=\"shelf-a\"} 100\n"));
+        let out = render("shelf-a", 100, &none());
+        assert!(out.contains("tankard_up{tank=\"shelf-a\"} 0\n"));
+        assert!(out.contains("tankard_last_poll_timestamp_seconds{tank=\"shelf-a\"} 100\n"));
         assert!(
             out.lines()
                 .filter(|l| !l.starts_with('#'))
@@ -75,15 +203,36 @@ mod tests {
     }
 
     #[test]
+    fn labels_are_escaped() {
+        let drives = [("a\"b".to_owned(), Reading::Celsius(30.0))];
+        let out = render(
+            "t",
+            1,
+            &Snapshot {
+                status: None,
+                drives: &drives,
+                fan: &DUMMY,
+                reboots_seen: 0,
+            },
+        );
+        assert!(out.contains("device=\"a\\\"b\""));
+    }
+
+    #[test]
     fn atomic_write_leaves_no_temp() {
         let dir = std::env::temp_dir().join(format!("tankard-prom-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         write(&dir, "a", "x\n").unwrap();
+        write(&dir, "a", "y\n").unwrap();
         let names: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, vec![std::ffi::OsString::from("tankard-a.prom")]);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("tankard-a.prom")).unwrap(),
+            "y\n"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -1,12 +1,10 @@
-//! Command line. `tankard --tank <name> <cmd>` reads `/etc/tankard/<name>.toml`;
-//! `-c <path>` names a config file directly.
-//!
-//! Exit codes: 0 ok, 1 error, 2 usage, 3 power-off refused, 70 not yet implemented.
+//! Command line. Exit codes: 0 ok, 1 error, 2 usage, 3 power-off refused, 4 wait timed out.
 
-use crate::{client::Client, config};
+use crate::{client::Client, config, daemon, guard};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -40,8 +38,8 @@ pub enum Cmd {
     },
     /// Show or change shelf power. Off runs the configured guard first.
     Power { state: Option<PowerState> },
-    /// Show or toggle the locator beacon.
-    Led,
+    /// Show or set the locator beacon.
+    Led { state: Option<OnOff> },
     /// Validate the config. --dropin prints the systemd drop-in for this instance.
     CheckConfig {
         #[arg(long)]
@@ -49,8 +47,6 @@ pub enum Cmd {
     },
     /// Wait until the shelf is powered.
     Wait {
-        #[arg(long)]
-        powered: bool,
         /// Seconds to wait before giving up.
         #[arg(long)]
         timeout: u64,
@@ -63,14 +59,19 @@ pub enum FanAction {
     Release,
 }
 
-#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum PowerState {
     On,
     Off,
 }
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum OnOff {
+    On,
+    Off,
+}
+
 impl Cli {
-    /// Resolve the instance name and config path.
     pub fn instance(&self) -> Result<(String, PathBuf), String> {
         let name = match (&self.tank, &self.config) {
             (Some(n), _) => n.clone(),
@@ -94,7 +95,6 @@ impl Cli {
     }
 }
 
-/// Read the API token from the systemd credential `token`.
 fn token() -> Result<String, String> {
     let dir = std::env::var("CREDENTIALS_DIRECTORY")
         .map_err(|_| "CREDENTIALS_DIRECTORY unset (run under systemd, or export it)".to_owned())?;
@@ -112,9 +112,28 @@ pub fn run(cli: Cli) -> ExitCode {
     }
 }
 
+fn client(cfg: &config::Config) -> Result<Client, String> {
+    Client::new(&cfg.tank.url, &token()?, cfg.tls.insecure_http).map_err(|e| e.to_string())
+}
+
 fn dispatch(cli: &Cli) -> Result<ExitCode, String> {
     let (name, path) = cli.instance()?;
-    let cfg = config::Config::load(&path).map_err(|e| e.to_string())?;
+    let off = matches!(
+        cli.cmd,
+        Cmd::Power {
+            state: Some(PowerState::Off)
+        }
+    );
+    let cfg = match config::Config::load(&path) {
+        Ok(c) => c,
+        // Power-off fails closed: a config that cannot be read, or that lacks
+        // the guard, refuses the off rather than erroring generically.
+        Err(e) if off => {
+            eprintln!("<3>tankard: power off refused: {e}");
+            return Ok(ExitCode::from(3));
+        }
+        Err(e) => return Err(e.to_string()),
+    };
     match &cli.cmd {
         Cmd::CheckConfig { dropin } => {
             if *dropin {
@@ -122,17 +141,13 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, String> {
             } else {
                 println!("tank {name}: config ok ({})", path.display());
             }
-            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Run => {
+            // SIGTERM's default action is safe: shadow mode holds no board state.
+            daemon::run(&name, &cfg, &token()?, daemon::Intervals::default())?;
         }
         Cmd::Status => {
-            let c = Client::new(
-                &cfg.tank.url,
-                &token()?,
-                cfg.tls.insecure_http,
-                cfg.tls.pin_sha256.as_deref(),
-            )
-            .map_err(|e| e.to_string())?;
-            let s = c.status().map_err(|e| e.to_string())?;
+            let s = client(&cfg)?.status().map_err(|e| e.to_string())?;
             println!(
                 "tank {name}: power {} fan {}% {} rpm uptime {}s",
                 s.power.state,
@@ -140,13 +155,90 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, String> {
                 s.fan.rpm,
                 s.uptime / 1000
             );
-            Ok(ExitCode::SUCCESS)
         }
-        _ => {
-            eprintln!("<4>tankard: this command is not implemented yet (v0.1)");
-            Ok(ExitCode::from(70))
+        Cmd::Temp => {
+            let t = client(&cfg)?.temp().map_err(|e| e.to_string())?;
+            println!(
+                "tank {name}: {:.1} C ({}) onboard {:.1} C valid {}",
+                t.active_temperature, t.active_source, t.ds18b20.temperature, t.ds18b20.valid
+            );
+        }
+        Cmd::Fan { action: None } => {
+            let f = client(&cfg)?.fan().map_err(|e| e.to_string())?;
+            println!(
+                "tank {name}: fan {}% {} rpm mode {} board target {}% fault {}",
+                f.pwm.percent, f.fan.rpm, f.control.mode, f.control.target_percent, f.fan.fault
+            );
+        }
+        Cmd::Fan {
+            action: Some(FanAction::Release),
+        } => {
+            let changed = client(&cfg)?.fan_release().map_err(|e| e.to_string())?;
+            println!(
+                "tank {name}: fan control {}",
+                if changed {
+                    "released"
+                } else {
+                    "already released"
+                }
+            );
+        }
+        Cmd::Led { state: None } => {
+            let s = client(&cfg)?.status().map_err(|e| e.to_string())?;
+            println!(
+                "tank {name}: beacon {}",
+                if s.beacon { "on" } else { "off" }
+            );
+        }
+        Cmd::Led { state: Some(st) } => {
+            let on = matches!(st, OnOff::On);
+            client(&cfg)?.set_beacon(on).map_err(|e| e.to_string())?;
+            println!("tank {name}: beacon {}", if on { "on" } else { "off" });
+        }
+        Cmd::Power { state: None } => {
+            let p = client(&cfg)?.power().map_err(|e| e.to_string())?;
+            println!(
+                "tank {name}: power {}",
+                if p.powered_on { "on" } else { "off" }
+            );
+        }
+        Cmd::Power {
+            state: Some(PowerState::On),
+        } => {
+            client(&cfg)?.set_power(true).map_err(|e| e.to_string())?;
+            println!("tank {name}: power on");
+        }
+        Cmd::Power {
+            state: Some(PowerState::Off),
+        } => {
+            // The guard runs first and decides; the board is not contacted
+            // (and the token not even read) unless it exits 0 in time.
+            let timeout = Duration::from_secs(cfg.power.guard_timeout_secs);
+            if let Err(r) = guard::check(cfg.power.off_guard.as_deref(), timeout) {
+                eprintln!("<3>tankard: {r}");
+                return Ok(ExitCode::from(3));
+            }
+            client(&cfg)?.set_power(false).map_err(|e| e.to_string())?;
+            println!("tank {name}: power off");
+        }
+        Cmd::Wait { timeout } => {
+            let c = client(&cfg)?;
+            let deadline = Instant::now() + Duration::from_secs(*timeout);
+            loop {
+                if c.power().map_err(|e| e.to_string())?.powered_on {
+                    println!("tank {name}: powered");
+                    break;
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    eprintln!("<3>tankard: tank {name}: not powered after {timeout}s");
+                    return Ok(ExitCode::from(4));
+                }
+                std::thread::sleep(left.min(Duration::from_secs(2)));
+            }
         }
     }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]

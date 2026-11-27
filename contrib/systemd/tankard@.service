@@ -1,6 +1,5 @@
-# One instance per Tank board: tankard@<name>.service reads /etc/tankard/<name>.toml.
-# Per-instance host settings (IPAddressAllow, ReadWritePaths) go in the drop-in
-# `tankard --tank <name> check-config --dropin` prints; see DESIGN.md.
+# Per-instance IPAddressAllow= and ReadWritePaths= come from a host drop-in:
+# `tankard --tank <name> check-config --dropin` prints it.
 [Unit]
 Description=tankard companion for OpenJBOD Tank board %i
 Documentation=https://gitlab.com/dunn.dev/tankard
@@ -13,18 +12,14 @@ ConditionPathExists=/etc/tankard/%i.toml
 Type=notify
 NotifyAccess=main
 ExecStart=/usr/bin/tankard --tank %i run
-ExecStopPost=/usr/bin/tankard --tank %i fan release
 Restart=on-failure
 RestartSec=10
 WatchdogSec=60
 
-# Token: a plain file, or swap in LoadCredentialEncrypted=token:/etc/credstore.encrypted/tankard-%i.token
-# (systemd-creds encrypt). The daemon reads $CREDENTIALS_DIRECTORY/token either way.
 LoadCredential=token:/etc/credstore/tankard-%i.token
 
 DynamicUser=yes
 SupplementaryGroups=disk
-# smartctl pass-through; to be confirmed in the lab.
 AmbientCapabilities=CAP_SYS_RAWIO
 CapabilityBoundingSet=CAP_SYS_RAWIO
 IPAddressDeny=any
@@ -42,6 +37,14 @@ MemoryDenyWriteExecute=yes
 NoNewPrivileges=yes
 SystemCallFilter=@system-service
 SystemCallArchitectures=native
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+KeyringMode=private
 
 [Install]
 WantedBy=tankard.target

@@ -1,0 +1,33 @@
+# /etc/tankard/<name>.toml: one file per Tank board. Required: tank.url,
+# metrics.dir, smart.devices and every fan key. The rest shows its default.
+# An unknown key is an error.
+
+[tank]
+# An IP literal: systemd's IPAddressAllow= takes addresses, not names.
+url = "https://192.0.2.10"
+
+[tls]
+# insecure_http = false         # plain http:// is rejected unless this is true
+
+[metrics]
+# Textfile collector directory; the file is tankard-<name>.prom.
+dir = "/var/lib/metrics"
+
+[power]
+# argv, no shell; argv[0] must be an absolute path. `power off` runs it first, and only
+# exit 0 within the timeout allows the off. Leftover child processes are killed.
+# Absent: `power off` is always refused.
+off_guard = ["/usr/local/bin/shelf-may-power-off"]
+# guard_timeout_secs = 30
+
+[smart]
+# Whole drives only (partition links are skipped). Only the last path component may use * and ?.
+devices = ["/dev/disk/by-id/ata-*"]
+# smartctl = "/usr/sbin/smartctl"
+# timeout_secs = 15
+
+[fan]
+curve = [[30.0, 25.0], [40.0, 45.0], [50.0, 70.0], [55.0, 100.0]]   # [celsius, percent]
+min_percent = 20
+hysteresis_c = 2.0              # downward deadband
+max_drop_percent = 5            # largest decrease per 10 s step

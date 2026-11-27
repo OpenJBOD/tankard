@@ -8,34 +8,36 @@
 
 A host-side companion daemon and CLI for [OpenJBOD](https://github.com/OpenJBOD) boards running the Tank firmware. It reads a board, writes Prometheus textfile metrics, computes a fan target from drive temperatures, and powers the shelf off only when a host-supplied guard passes. One Rust binary, one systemd instance per board.
 
-Status: milestone 0 skeleton. The client reads `/api/status`; the daemon, fan loop and power commands arrive in v0.1.
+Status: v0.1 feature set, not yet tagged.
+
+```sh
+tankard --tank <name> status | temp | fan | led [on|off] | power [on|off] | check-config [--dropin]
+tankard --tank <name> wait --timeout 120
+tankard --tank <name> fan release     # hand fan control back to the board; idempotent
+tankard --tank <name> run             # the daemon, normally started by systemd
+```
+
+Exit codes: 0 ok, 1 error, 2 usage, 3 power-off refused, 4 wait timed out. Outside systemd, the CLI reads the token from `$CREDENTIALS_DIRECTORY/token`.
 
 ## Quickstart
 
 ```sh
-cargo test --workspace            # client against the in-repo mock
-sudo install -m 0755 tankard /usr/bin/
-sudo install -m 0644 dist/systemd/tankard@.service dist/systemd/tankard.target /etc/systemd/system/
+cargo build --release
+sudo install -m 0755 target/release/tankard /usr/bin/   # the unit runs /usr/bin/tankard
+sudo install -m 0644 contrib/systemd/tankard@.service contrib/systemd/tankard.target /etc/systemd/system/
 ```
 
 Per board, with `<name>` of your choosing:
 
-1. Write `/etc/tankard/<name>.toml` (see DESIGN.md for the keys) and the token to `/etc/credstore/tankard-<name>.token`.
+1. Write `/etc/tankard/<name>.toml` (start from `contrib/tankard.example.toml`) and the token to `/etc/credstore/tankard-<name>.token`.
 2. `tankard --tank <name> check-config`, then install the drop-in `tankard --tank <name> check-config --dropin` prints at `/etc/systemd/system/tankard@<name>.service.d/host.conf`.
 3. `systemctl enable --now tankard@<name>`.
 
 ## More
 
-- [DESIGN.md](DESIGN.md): principles, the N-board systemd template, failsafe, testing, upstream plan, milestones.
-- `dist/systemd/`: the template unit, the target and a drop-in example.
+- [DESIGN.md](DESIGN.md): architecture and decisions.
+- `contrib/`: the systemd template unit and target, and `tankard.example.toml`, an annotated config.
 - `crates/tank-mock`: the Tank API mock the tests run against.
-
-## Contributing
-
-Issues and changes are welcome on either forge once the repository is public:
-GitLab (canonical): https://gitlab.com/dunn.dev/tankard (issues, merge requests)
-GitHub (mirror): https://github.com/andrewdunndev/tankard (issues, pull requests)
-GitHub pull requests are landed through GitLab; the mirror then marks them merged.
 
 ## License
 

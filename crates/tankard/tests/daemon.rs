@@ -1,0 +1,206 @@
+//! The daemon against tank-mock.
+#![cfg(unix)]
+
+mod common;
+use common::{Rig, kill, series};
+use std::os::unix::net::UnixDatagram;
+use std::time::{Duration, Instant};
+use tankard::{
+    client::Reader,
+    config::Config,
+    daemon::{Daemon, Intervals},
+};
+
+fn up(t: &str) -> bool {
+    series(t, "tankard_up").is_some()
+}
+
+#[test]
+fn minimal_config_runs_the_daemon_and_refuses_power_off() {
+    let r = Rig::minimal("m", "tok-m");
+    let d = r.spawn_daemon();
+    let t = r.wait_prom(15, |t| t.contains("tankard_fan_target_percent"));
+    kill(d);
+    assert_eq!(series(&t, "tankard_up").as_deref(), Some("1"));
+    assert!(r.mock.writes().is_empty());
+    let before = r.mock.log().len();
+    let (code, _, err) = r.run(&["power", "off"]);
+    assert_eq!(code, 3, "{err}");
+    assert_eq!(r.mock.log().len(), before, "board contacted");
+    assert!(r.mock.powered());
+}
+
+#[test]
+fn metrics_shadow_and_zero_writes() {
+    let r = Rig::new("a", "tok-a");
+    r.drive("ata-D1", Some(&Rig::temp_json(30)));
+    r.drive("ata-D2", Some(Rig::STANDBY));
+    r.drive("ata-D1-part1", None);
+    let d = r.spawn_daemon();
+    let t = r.wait_prom(15, |t| t.contains("tankard_fan_target_percent"));
+    kill(d);
+    assert_eq!(series(&t, "tankard_up").as_deref(), Some("1"));
+    assert!(series(&t, "tankard_last_poll_timestamp_seconds").is_some());
+    assert_eq!(series(&t, "openjbod_powered").as_deref(), Some("1"));
+    assert_eq!(
+        series(&t, "tankard_fan_target_percent").as_deref(),
+        Some("42")
+    );
+    assert!(
+        t.contains("tankard_drive_standby{tank=\"a\",device=\"ata-D2\"} 1"),
+        "{t}"
+    );
+    assert!(t.contains("tankard_drive_temp_celsius{tank=\"a\",device=\"ata-D1\"} 30"));
+    assert!(t.contains("tankard_fan_mode{tank=\"a\",mode=\"shadow\"} 1"));
+    assert!(!t.contains("part1"), "partitions are not read");
+    assert!(
+        t.lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+            .all(|l| l.contains("tank=\"a\""))
+    );
+    assert!(r.mock.writes().is_empty(), "{:?}", r.mock.writes());
+    let calls = std::fs::read_to_string(r.dir.join("calls.log")).unwrap();
+    assert!(
+        calls
+            .lines()
+            .all(|l| l.starts_with("--json -n standby -A ")),
+        "{calls}"
+    );
+    assert!(!r.prom.join(".tankard-a.prom.tmp").exists());
+}
+
+#[test]
+fn unknown_drive_goes_hot() {
+    let r = Rig::new("a", "tok-a");
+    r.drive("ata-D1", Some(&Rig::temp_json(30)));
+    r.drive("ata-D2", None);
+    let d = r.spawn_daemon();
+    let t = r.wait_prom(15, |t| t.contains("tankard_fan_target_percent"));
+    kill(d);
+    assert_eq!(
+        series(&t, "tankard_fan_target_percent").as_deref(),
+        Some("100")
+    );
+    assert!(t.contains("tankard_drive_read_ok{tank=\"a\",device=\"ata-D2\"} 0"));
+}
+
+#[test]
+fn board_down_is_up_zero_and_hot() {
+    let r = Rig::new("a", "tok-a");
+    r.drive("ata-D1", Some(&Rig::temp_json(30)));
+    r.mock.set_drop(true);
+    let d = r.spawn_daemon();
+    let t = r.wait_prom(15, up);
+    kill(d);
+    assert_eq!(series(&t, "tankard_up").as_deref(), Some("0"));
+    assert_eq!(
+        series(&t, "tankard_fan_target_percent").as_deref(),
+        Some("100")
+    );
+}
+
+#[test]
+fn two_instances_do_not_interfere() {
+    let a = Rig::new("a", "tok-a");
+    let b = Rig::new("b", "tok-b");
+    a.drive("ata-A1", Some(&Rig::temp_json(30)));
+    b.drive("ata-B1", Some(&Rig::temp_json(48)));
+    b.mock.set_board_temp(45.0);
+    b.mock.set_powered(false);
+    let (da, db) = (a.spawn_daemon(), b.spawn_daemon());
+    let ta = a.wait_prom(15, |t| t.contains("tankard_fan_target_percent"));
+    let tb = b.wait_prom(15, |t| t.contains("tankard_fan_target_percent"));
+    kill(da);
+    kill(db);
+    for (t, name) in [(&ta, "a"), (&tb, "b")] {
+        assert!(
+            t.lines()
+                .filter(|l| !l.starts_with('#') && !l.is_empty())
+                .all(|l| l.contains(&format!("tank=\"{name}\""))),
+            "{t}"
+        );
+    }
+    assert_eq!(series(&ta, "openjbod_powered").as_deref(), Some("1"));
+    assert_eq!(series(&tb, "openjbod_powered").as_deref(), Some("0"));
+    assert!(ta.contains("ata-A1") && !ta.contains("ata-B1"));
+    assert_ne!(a.prom_file(), b.prom_file());
+    for r in [&a, &b] {
+        assert!(!r.mock.log().is_empty());
+        assert!(
+            r.mock
+                .log()
+                .iter()
+                .all(|l| l.authorized && l.method == "GET")
+        );
+    }
+}
+
+#[test]
+fn reboot_is_counted() {
+    let r = Rig::new("a", "tok-a");
+    r.drive("ata-D1", Some(&Rig::temp_json(30)));
+    let cfg = Config::load(&r.cfg).unwrap();
+    let client = Reader::new(&r.mock.url(), "tok-a", true).unwrap();
+    let iv = Intervals {
+        board: Duration::from_millis(10),
+        smart: Duration::from_millis(10),
+    };
+    let mut d = Daemon::new("a", &cfg, client, iv).unwrap();
+    let mut beats = 0;
+    d.tick(Instant::now(), 100, &mut || beats += 1).unwrap();
+    r.mock.reboot();
+    d.tick(Instant::now(), 110, &mut || beats += 1).unwrap();
+    let t = std::fs::read_to_string(r.prom_file()).unwrap();
+    assert_eq!(
+        series(&t, "tankard_board_reboots_seen_total").as_deref(),
+        Some("1"),
+        "{t}"
+    );
+    assert!(beats >= 2, "watchdog fed between steps");
+    assert!(r.mock.writes().is_empty());
+}
+
+#[test]
+fn reboot_is_counted_while_unpowered() {
+    let r = Rig::new("a", "tok-a");
+    r.mock.set_powered(false);
+    let cfg = Config::load(&r.cfg).unwrap();
+    let client = Reader::new(&r.mock.url(), "tok-a", true).unwrap();
+    let iv = Intervals {
+        board: Duration::from_millis(10),
+        smart: Duration::from_millis(10),
+    };
+    let mut d = Daemon::new("a", &cfg, client, iv).unwrap();
+    d.tick(Instant::now(), 100, &mut || ()).unwrap();
+    r.mock.reboot();
+    d.tick(Instant::now(), 110, &mut || ()).unwrap();
+    let t = std::fs::read_to_string(r.prom_file()).unwrap();
+    assert!(
+        t.contains("tankard_fan_mode{tank=\"a\",mode=\"unpowered\"} 1"),
+        "{t}"
+    );
+    assert_eq!(
+        series(&t, "tankard_board_reboots_seen_total").as_deref(),
+        Some("1")
+    );
+}
+
+#[test]
+fn sd_notify_ready_and_watchdog_from_the_binary() {
+    let r = Rig::new("a", "tok-a");
+    r.drive("ata-D1", Some(&Rig::temp_json(30)));
+    let rx = UnixDatagram::bind(&r.notify).unwrap();
+    rx.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    let d = r
+        .command(&["run"])
+        .env("NOTIFY_SOCKET", &r.notify)
+        .spawn()
+        .unwrap();
+    let mut got = Vec::new();
+    let mut buf = [0u8; 64];
+    while !(got.contains(&"READY=1".to_owned()) && got.contains(&"WATCHDOG=1".to_owned())) {
+        let n = rx.recv(&mut buf).expect("notify datagram");
+        got.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+    }
+    kill(d);
+}

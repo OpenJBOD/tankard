@@ -104,7 +104,7 @@ fn firmware_info_is_exported() {
     let t = r.wait_prom(15, |t| t.contains("openjbod_info"));
     kill(d);
     assert!(
-        t.contains("openjbod_info{tank=\"a\",firmware_version=\"0.0.0\"} 1"),
+        t.contains("openjbod_info{tank=\"a\",firmware_version=\"1.0.0\"} 1"),
         "{t}"
     );
 }

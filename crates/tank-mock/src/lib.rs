@@ -158,11 +158,17 @@ impl Mock {
             boot: Instant::now(),
             uptime_base_ms: 3_600_000,
             environment: default_environment(),
-            other_settings:
-                json!({"network": {"hostname": "tank-mock"}, "console": {"uart_enabled": true}})
-                    .as_object()
-                    .cloned()
-                    .unwrap_or_default(),
+            other_settings: json!({
+                "network": {"hostname": "tank-mock", "ip_method": "dhcp", "ipv6_mode": "slaac"},
+                "power": {"ignore_power_switch": false, "on_boot": false, "on_boot_delay": 0,
+                    "follow_usb": false, "follow_usb_delay": 0},
+                "http": {"enable_http": true, "enable_https": false, "http_port": 80,
+                    "https_port": 443, "use_custom_certificates": false},
+                "console": {"uart_enabled": true, "usb_enabled": true}
+            })
+            .as_object()
+            .cloned()
+            .unwrap_or_default(),
             log: Vec::new(),
             admin: Vec::new(),
             fail500: false,
@@ -399,7 +405,7 @@ fn serve(mut conn: impl Read + Write, state: &Mutex<State>) -> std::io::Result<(
     reader.read_exact(&mut raw)?;
     let body = String::from_utf8_lossy(&raw).into_owned();
     drop(reader);
-    let path = target.split_once('?').map_or(target.as_str(), |(p, _)| p);
+    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
 
     let reply = {
         let mut s = state.lock().unwrap();
@@ -419,12 +425,13 @@ fn serve(mut conn: impl Read + Write, state: &Mutex<State>) -> std::io::Result<(
             std::thread::sleep(Duration::from_secs(30));
             return Ok(());
         }
-        if !authorized {
-            js(401, json!({"status": "unauthorized"}))
+        let public = method == "POST" && matches!(path, "/api/login" | "/api/logout");
+        if !authorized && !public {
+            js(401, json!({"error": "unauthorized"}))
         } else if s.fail500 {
             js(500, json!({"status": "error"}))
         } else {
-            route(&mut s, &method, path, &body, &raw, &ctype)
+            route(&mut s, &method, path, query, &body, &raw, &ctype)
         }
     };
     write!(
@@ -448,12 +455,48 @@ fn shown_duty(s: &State) -> u8 {
     if external(s) { s.duty_percent } else { 40 }
 }
 
+/// 400 in the `{status, error}` shape (fan, settings).
 fn bad() -> Reply {
-    js(400, json!({"status": "bad_request"}))
+    js(400, json!({"status": "error", "error": "bad_request"}))
 }
 
+/// 400 in the `{status, message}` shape (users, restore).
+fn bad_msg(message: &str) -> Reply {
+    js(400, json!({"status": "error", "message": message}))
+}
+
+/// 400 in the `{success, message}` shape (login, tokens, certificates).
+fn bad_success(message: &str) -> Reply {
+    js(400, json!({"success": false, "message": message}))
+}
+
+/// The value of `key` in a `k=v&k=v` form body or query string.
 fn form_field<'a>(body: &'a str, key: &str) -> Option<&'a str> {
-    body.strip_prefix(key)?.strip_prefix('=')
+    body.split('&')
+        .find_map(|kv| kv.strip_prefix(key)?.strip_prefix('='))
+}
+
+/// Whether `new` has the same JSON shape as the known-good `old`.
+fn fits(old: &Value, new: &Value) -> bool {
+    match (old, new) {
+        (Value::Number(o), Value::Number(n)) => !o.is_i64() || n.is_i64(),
+        (Value::Array(o), Value::Array(n)) => o
+            .first()
+            .is_none_or(|first| n.iter().all(|x| fits(first, x))),
+        (Value::Object(o), Value::Object(n)) => n
+            .iter()
+            .all(|(k, v)| o.get(k).is_some_and(|ov| fits(ov, v))),
+        _ => std::mem::discriminant(old) == std::mem::discriminant(new),
+    }
+}
+
+fn enum_ok(key: &str, v: &Value) -> bool {
+    let allowed: &[&str] = match key {
+        "ip_method" => &["dhcp", "static"],
+        "ipv6_mode" => &["disabled", "slaac", "dhcpv6", "static"],
+        _ => return true,
+    };
+    v.as_str().is_some_and(|s| allowed.contains(&s))
 }
 
 fn multipart_part(raw: &[u8], boundary: &str, name: &str) -> Option<Vec<u8>> {
@@ -477,7 +520,15 @@ fn multipart_part(raw: &[u8], boundary: &str, name: &str) -> Option<Vec<u8>> {
     None
 }
 
-fn route(s: &mut State, method: &str, path: &str, body: &str, raw: &[u8], ctype: &str) -> Reply {
+fn route(
+    s: &mut State,
+    method: &str,
+    path: &str,
+    query: &str,
+    body: &str,
+    raw: &[u8],
+    ctype: &str,
+) -> Reply {
     let json_body = || serde_json::from_str::<Value>(body).ok();
     let text = |v: &Value, k: &str| v[k].as_str().map(str::to_owned);
     let uptime = s.uptime_base_ms + s.boot.elapsed().as_millis() as u64;
@@ -491,10 +542,15 @@ fn route(s: &mut State, method: &str, path: &str, body: &str, raw: &[u8], ctype:
                 "uptime": uptime,
                 "temperature": {"valid": true, "active_source": "onboard",
                     "ds18b20": {"temperature": t, "valid": true},
+                    "ds18b20_ext": {"temperature": 0.0, "valid": false, "present": false},
                     "rp2040": {"temperature": 36.3, "valid": true}},
                 "fan": {"valid": true, "rpm": 1200, "speed_percent": duty, "fault": false},
-                "device": {"serial": "MOCK0000", "version": "0.0.0", "board_revision": "mock", "hostname": "tank-mock"},
-                "power": {"state": power_state(s), "on_boot": false},
+                "device": {"serial": "MOCK0000", "version": "1.0.0+abc1234", "board_revision": "mock", "hostname": "tank-mock"},
+                "network": {"mac_address": "00:00:00:00:00:00", "ip_address": "192.168.1.100",
+                    "subnet_mask": "255.255.255.0", "gateway": "192.168.1.1",
+                    "ip_method": "DHCP", "ipv6_mode": "SLAAC", "ipv6_addresses": []},
+                "power": {"state": power_state(s), "on_boot": false, "on_boot_delay": 0,
+                    "follow_usb": false, "follow_usb_delay": 0},
                 "beacon": s.beacon
             }),
         ),
@@ -502,8 +558,10 @@ fn route(s: &mut State, method: &str, path: &str, body: &str, raw: &[u8], ctype:
         ("GET", "/api/device_info") => js(
             200,
             json!({
-                "serial": "MOCK0000", "version": "0.0.0 (mock)", "firmware_version": "0.0.0",
-                "bootloader_version": 1, "board_revision": "mock", "mac_address": "00:00:00:00:00:00"
+                "serial": "MOCK0000", "version": "1.0.0+abc1234", "firmware_version": "1.0.0",
+                "bootloader_version": 1, "board_revision": "mock",
+                "ip_address": "192.168.1.100", "subnet_mask": "255.255.255.0",
+                "gateway": "192.168.1.1", "mac_address": "00:00:00:00:00:00"
             }),
         ),
         ("GET", "/api/power") => js(
@@ -521,12 +579,16 @@ fn route(s: &mut State, method: &str, path: &str, body: &str, raw: &[u8], ctype:
             )
         }
         ("POST", "/api/led") => {
-            let Some(beacon) = json_body().and_then(|v| v["beacon"].as_bool()) else {
-                return bad();
-            };
-            s.admin.push(Admin::Led { beacon });
-            s.beacon = beacon;
-            js(200, json!({"status": "success"}))
+            // The firmware answers 200 with an empty body, valid request or not.
+            if let Some(beacon) = json_body().and_then(|v| v["beacon"].as_bool()) {
+                s.admin.push(Admin::Led { beacon });
+                s.beacon = beacon;
+            }
+            Reply {
+                code: 200,
+                ctype: "text/plain",
+                body: Vec::new(),
+            }
         }
         ("GET", "/api/temp") => js(
             200,
@@ -543,14 +605,25 @@ fn route(s: &mut State, method: &str, path: &str, body: &str, raw: &[u8], ctype:
             200,
             json!({
                 "status": "fan_reading",
-                "pwm": {"duty": 64, "percent": duty},
-                "fan": {"rpm": if s.tach_valid { 1200 } else { 0 }, "tach_valid": s.tach_valid, "fault": !s.tach_valid, "stall": !s.tach_valid},
-                "control": {"mode": if external(s) { "external" } else { "auto" }, "target_percent": 40},
+                "pwm": {"duty": u32::from(duty) * 255 / 100, "percent": duty, "base_hz": 26000, "divide": 1, "effective_hz": 26000},
+                "fan": {"rpm": if s.tach_valid { 1200 } else { 0 }, "tach_count": if s.tach_valid { 40 } else { 0 },
+                    "tach_valid": s.tach_valid, "fault": !s.tach_valid, "stall": !s.tach_valid,
+                    "spin_fail": false, "drive_fail": false, "watchdog": false, "status_reg": 0},
+                "tach": {"pulses_per_rev": 2, "edges": 5, "edges_auto": true, "range": 1, "min_rpm": 500},
+                "control": {"mode": if external(s) { "external" } else { "auto" }, "target_percent": 40, "min_drive_percent": 0},
                 "initialized": true
             }),
         ),
         ("POST", "/api/fan/set") => {
-            let Some(pct) = form_field(body, "percent").and_then(|v| v.parse::<u8>().ok()) else {
+            let pct = match (form_field(body, "duty"), form_field(body, "percent")) {
+                (Some(d), _) => d
+                    .parse::<u8>()
+                    .ok()
+                    .map(|d| (u16::from(d) * 100 / 255) as u8),
+                (None, Some(p)) => p.parse::<u8>().ok(),
+                _ => None,
+            };
+            let Some(pct) = pct else {
                 return bad();
             };
             s.admin.push(Admin::FanSet { percent: pct });
@@ -559,21 +632,36 @@ fn route(s: &mut State, method: &str, path: &str, body: &str, raw: &[u8], ctype:
             }
             js(
                 200,
-                json!({"status": "fan_set_success", "pwm": {"percent": s.duty_percent}}),
+                json!({"status": "fan_set_success",
+                    "pwm": {"duty": u32::from(s.duty_percent) * 255 / 100, "percent": s.duty_percent},
+                    "note": "automatic control may override this value"}),
             )
         }
         ("GET", "/api/fan/calibrate") => js(
             200,
-            json!({"state": "idle", "phase": "idle", "progress_percent": 0, "result": null}),
+            json!({
+                "state": "idle", "phase": "none", "progress_percent": 0, "elapsed_ms": 0,
+                "abort_reason": null,
+                "result": {
+                    "tach_present": true, "monotonic": true, "atx_power_on": true,
+                    "budget_cutoff": false, "used_retry": false, "min_spin_percent": 15,
+                    "max_rpm": 1490, "rpm_at": [[15, 380], [50, 820], [100, 1490]],
+                    "chosen_pwm_base_hz": 26000, "chosen_edges": 5, "chosen_range": 1,
+                    "assumed_ppr": 2, "suggested_ppr": 2, "confidence": 90,
+                    "note": "calibration complete"
+                }
+            }),
         ),
         ("POST", "/api/fan/calibrate") => {
-            let Some(action) = form_field(body, "action") else {
-                return bad();
-            };
+            let action = form_field(body, "action").unwrap_or("start");
             s.admin.push(Admin::FanCalibrate {
                 action: action.to_owned(),
             });
-            js(202, json!({"status": "calibration_started"}))
+            match form_field(body, "action") {
+                Some("abort") => js(200, json!({"status": "calibration_abort_requested"})),
+                Some("reset") => js(200, json!({"status": "fan_hw_reset"})),
+                _ => js(202, json!({"status": "calibration_started"})),
+            }
         }
         ("GET", "/api/settings") => {
             let mut all = s.other_settings.clone();
@@ -582,21 +670,36 @@ fn route(s: &mut State, method: &str, path: &str, body: &str, raw: &[u8], ctype:
         }
         ("POST", "/api/settings") => {
             let Ok(Value::Object(posted)) = serde_json::from_str::<Value>(body) else {
-                return js(400, json!({"status": "bad_json"}));
+                return js(400, json!({"status": "error", "error": "bad_json"}));
             };
             for (k, v) in posted {
+                // Like the firmware, ignore unknown keys and values of the wrong type.
                 match (k.as_str(), v) {
                     // The firmware replaces the whole block it is handed.
-                    ("environment", Value::Object(env)) => s.environment = env,
+                    ("environment", Value::Object(env)) => {
+                        let known = default_environment();
+                        s.environment = env
+                            .into_iter()
+                            .filter(|(k, v)| known.get(k).is_none_or(|old| fits(old, v)))
+                            .collect();
+                    }
                     (_, Value::Object(o)) => {
-                        s.other_settings.insert(k, Value::Object(o));
+                        if let Some(Value::Object(group)) = s.other_settings.get_mut(&k) {
+                            for (key, new) in o {
+                                if group.get(&key).is_some_and(|old| fits(old, &new))
+                                    && enum_ok(&key, &new)
+                                {
+                                    group.insert(key, new);
+                                }
+                            }
+                        }
                     }
                     _ => {}
                 }
             }
             js(
                 200,
-                json!({"status": "success", "message": "Settings updated successfully", "restart_required": false}),
+                json!({"status": "settings_updated", "result": "success"}),
             )
         }
         ("GET", "/api/settings/backup") => Reply {
@@ -615,9 +718,9 @@ fn route(s: &mut State, method: &str, path: &str, body: &str, raw: &[u8], ctype:
         }
         ("GET", "/api/tokens") => js(200, json!([{"id": "ab12cd34", "label": "mock"}])),
         ("POST", "/api/tokens") => {
-            let Some(label) = json_body().and_then(|v| text(&v, "label")) else {
-                return bad();
-            };
+            let label = json_body()
+                .and_then(|v| text(&v, "label"))
+                .unwrap_or_else(|| "token".to_owned());
             s.admin.push(Admin::TokenCreate { label });
             js(
                 200,
@@ -625,36 +728,51 @@ fn route(s: &mut State, method: &str, path: &str, body: &str, raw: &[u8], ctype:
             )
         }
         ("DELETE", "/api/tokens") => {
-            let Some(id) = json_body().and_then(|v| text(&v, "id")) else {
-                return bad();
+            let Some(id) = form_field(query, "id")
+                .map(str::to_owned)
+                .or_else(|| json_body().and_then(|v| text(&v, "id")))
+            else {
+                return bad_success("id required");
             };
             s.admin.push(Admin::TokenDelete { id });
             js(200, json!({"success": true}))
         }
+        ("GET", "/api/users") => js(200, json!({"1": {"username": "admin"}})),
         ("POST", "/api/users") => {
             let Some(v) = json_body() else {
-                return bad();
+                return bad_msg("invalid JSON");
             };
             let (Some(action), Some(username)) = (text(&v, "action"), text(&v, "username")) else {
-                return bad();
+                return bad_msg("action and username required");
             };
             let password = text(&v, "password");
+            let pw_ok = password
+                .as_ref()
+                .is_some_and(|p| (8..=64).contains(&p.len()));
+            match action.as_str() {
+                "create" if !(1..=31).contains(&username.len()) || !pw_ok => {
+                    return bad_msg("invalid username or password length");
+                }
+                "update" if !pw_ok => return bad_msg("invalid password length"),
+                "create" | "update" | "delete" => {}
+                _ => return bad_msg("unknown action"),
+            }
             s.admin.push(Admin::User {
                 action,
                 username,
                 password,
             });
-            js(200, json!({"status": "success", "message": "ok"}))
+            js(200, json!({"status": "success", "message": "user updated"}))
         }
         ("POST", "/api/certificates/upload") => {
             let Some(boundary) = ctype.split_once("boundary=").map(|(_, b)| b) else {
-                return bad();
+                return bad_success("multipart body required");
             };
             let (Some(certificate), Some(private_key)) = (
                 multipart_part(raw, boundary, "certificate"),
                 multipart_part(raw, boundary, "private_key"),
             ) else {
-                return bad();
+                return bad_success("certificate and private_key required");
             };
             s.admin.push(Admin::Certificates {
                 certificate,
@@ -662,8 +780,23 @@ fn route(s: &mut State, method: &str, path: &str, body: &str, raw: &[u8], ctype:
             });
             js(
                 200,
-                json!({"status": "success", "message": "stored", "certificate_size": 1, "private_key_size": 1}),
+                json!({"success": true, "message": "certificates stored"}),
             )
+        }
+        ("POST", "/api/login") => {
+            let creds =
+                json_body().and_then(|v| Some((text(&v, "username")?, text(&v, "password")?)));
+            match creds {
+                Some((u, p)) if !u.is_empty() && !p.is_empty() => js(200, json!({"success": true})),
+                _ => bad_success("username and password required"),
+            }
+        }
+        ("POST", "/api/logout") => js(200, json!({"success": true})),
+        ("POST", "/api/reset/config") => {
+            js(200, json!({"status": "reset_config", "result": "accepted"}))
+        }
+        ("POST", "/api/reset/device") => {
+            js(200, json!({"status": "reset_device", "result": "accepted"}))
         }
         ("POST", "/api/firmware") => {
             s.admin.push(Admin::Firmware {

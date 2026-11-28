@@ -165,7 +165,7 @@ fn token_create_and_delete_bodies() {
 fn user_action_bodies() {
     let m = Mock::start("secret").unwrap();
     let c = c(&m);
-    c.user_action("create", "u", Some("pw")).unwrap();
+    c.user_action("create", "u", Some("password1")).unwrap();
     only_write(&m, "POST", "/api/users", "application/json");
     c.user_action("delete", "u", None).unwrap();
     assert_eq!(
@@ -174,7 +174,7 @@ fn user_action_bodies() {
             Admin::User {
                 action: "create".into(),
                 username: "u".into(),
-                password: Some("pw".into())
+                password: Some("password1".into())
             },
             Admin::User {
                 action: "delete".into(),

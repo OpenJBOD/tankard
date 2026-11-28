@@ -1,7 +1,7 @@
 # Vendored from https://github.com/OpenJBOD/tank (openapi.yaml)
 # ref: docs/openapi
-# sha: f82ab85a1040b416b88add623fd9cce426cf6a21
-# Not merged upstream yet. Re-vendor with: just spec-vendor <tank_dir> <ref>
+# sha: fc2b11c5e1dc64d537ec553d84e080f32623865d
+# Re-vendor with: just spec-vendor <tank_dir> <ref>
 openapi: 3.1.0
 info:
   title: OpenJBOD Tank HTTP API
@@ -16,6 +16,9 @@ info:
     session cookie (from `/api/login`) or a bearer API token (from `/api/tokens`).
     Unauthenticated API calls get `401 {"error":"unauthorized"}`. HTTP Basic auth is
     not supported.
+
+    The device also serves HTML pages for its web UI (`/`, `/login`, `/network`
+    and others). They are out of scope for this document.
   license:
     name: Apache-2.0
     identifier: Apache-2.0
@@ -37,8 +40,6 @@ tags:
     description: Local user accounts.
   - name: maintenance
     description: Firmware update and resets.
-  - name: ui
-    description: HTML pages served by the device.
 security:
   - bearerAuth: []
   - cookieAuth: []
@@ -118,7 +119,10 @@ paths:
             schema:
               type: object
               properties:
-                label: {type: string, maxLength: 32}
+                label:
+                  type: string
+                  maxLength: 31
+                  description: Characters outside `A-Za-z0-9 _.-` are stripped.
       responses:
         "200":
           description: Token created.
@@ -148,7 +152,9 @@ paths:
       tags: [auth]
       operationId: deleteToken
       summary: Revoke an API token
-      description: The id is taken from the `id` query parameter, else from a JSON body.
+      description: |
+        Use the `id` query parameter. The server does not deliver DELETE bodies, so
+        the JSON body form is not reliable.
       parameters:
         - name: id
           in: query
@@ -209,7 +215,8 @@ paths:
       summary: Turn the locator beacon on or off
       description: |
         The beacon is not persisted. The handler answers 200 with an empty body, also
-        when the body is not valid; an invalid body changes nothing.
+        when the body is not valid; an invalid body changes nothing. A body longer than
+        32 bytes ends the request without a normal HTTP reply.
       requestBody:
         required: true
         content:
@@ -317,7 +324,8 @@ paths:
         The body is form-encoded, not JSON. `duty` takes precedence over `percent` when
         both are present. Values are clamped (duty 0-255, percent 0-100). Automatic
         control overrides the value within one update interval unless
-        `use_external_fan_control` is set.
+        `use_external_fan_control` is set. A body of 64 bytes or more ends the request
+        without a normal HTTP reply.
       requestBody:
         required: true
         content:
@@ -379,7 +387,8 @@ paths:
       description: |
         The body is form-encoded. `action=abort` aborts a running calibration,
         `action=reset` restores the fan hardware defaults, and anything else
-        (including an empty body) starts a calibration.
+        (including an empty body) starts a calibration. A body of 64 bytes or more ends
+        the request without a normal HTTP reply.
       requestBody:
         content:
           application/x-www-form-urlencoded:
@@ -458,7 +467,8 @@ paths:
         missing from a present group keep their current value, except `fan_curve`
         when sent, which should carry all five points. Unknown keys are ignored.
         Changing `http` restarts the web server. Changing `console` takes effect
-        after a reboot. The `fan_cal_*` fields are read-only.
+        after a reboot. The `fan_cal_*` fields are read-only. A body over 1023 bytes
+        ends the request without a normal HTTP reply.
       requestBody:
         required: true
         content:
@@ -611,7 +621,10 @@ paths:
         "413":
           description: Body too large. Empty body.
         "500":
-          description: The change could not be saved.
+          description: |
+            The change could not be saved. Also returned when `create` names a username
+            that already exists, when the user table is full, and when `update` names a
+            user that does not exist.
           content:
             application/json:
               schema: {$ref: "#/components/schemas/StatusMessage"}
@@ -720,6 +733,7 @@ paths:
       tags: [maintenance]
       operationId: resetConfig
       summary: Reset all configuration to defaults
+      description: Accepting the request schedules a reboot.
       responses:
         "200":
           description: Accepted.
@@ -743,102 +757,6 @@ paths:
                   status: {type: string, const: reset_config}
                   result: {type: string, const: error}
                   code: {type: integer, description: Negative errno from the firmware.}
-  /login:
-    get:
-      tags: [ui]
-      operationId: pageLogin
-      summary: Login page (public)
-      security: []
-      responses:
-        "200": {$ref: "#/components/responses/Page"}
-  /:
-    get:
-      tags: [ui]
-      operationId: pageIndex
-      summary: Dashboard page
-      responses:
-        "200": {$ref: "#/components/responses/Page"}
-        "302": {$ref: "#/components/responses/LoginRedirect"}
-  /about:
-    get:
-      tags: [ui]
-      operationId: pageAbout
-      summary: About page
-      responses:
-        "200": {$ref: "#/components/responses/Page"}
-        "302": {$ref: "#/components/responses/LoginRedirect"}
-  /network:
-    get:
-      tags: [ui]
-      operationId: pageNetwork
-      summary: Network settings page
-      responses:
-        "200": {$ref: "#/components/responses/Page"}
-        "302": {$ref: "#/components/responses/LoginRedirect"}
-  /power:
-    get:
-      tags: [ui]
-      operationId: pagePower
-      summary: Power settings page
-      responses:
-        "200": {$ref: "#/components/responses/Page"}
-        "302": {$ref: "#/components/responses/LoginRedirect"}
-  /http:
-    get:
-      tags: [ui]
-      operationId: pageHttp
-      summary: HTTP settings page
-      responses:
-        "200": {$ref: "#/components/responses/Page"}
-        "302": {$ref: "#/components/responses/LoginRedirect"}
-  /environment:
-    get:
-      tags: [ui]
-      operationId: pageEnvironment
-      summary: Environment and fan page
-      responses:
-        "200": {$ref: "#/components/responses/Page"}
-        "302": {$ref: "#/components/responses/LoginRedirect"}
-  /console:
-    get:
-      tags: [ui]
-      operationId: pageConsole
-      summary: Console settings page
-      responses:
-        "200": {$ref: "#/components/responses/Page"}
-        "302": {$ref: "#/components/responses/LoginRedirect"}
-  /users:
-    get:
-      tags: [ui]
-      operationId: pageUsers
-      summary: Users page
-      responses:
-        "200": {$ref: "#/components/responses/Page"}
-        "302": {$ref: "#/components/responses/LoginRedirect"}
-  /tokens:
-    get:
-      tags: [ui]
-      operationId: pageTokens
-      summary: API tokens page
-      responses:
-        "200": {$ref: "#/components/responses/Page"}
-        "302": {$ref: "#/components/responses/LoginRedirect"}
-  /firmware:
-    get:
-      tags: [ui]
-      operationId: pageFirmware
-      summary: Firmware update page
-      responses:
-        "200": {$ref: "#/components/responses/Page"}
-        "302": {$ref: "#/components/responses/LoginRedirect"}
-  /reset:
-    get:
-      tags: [ui]
-      operationId: pageReset
-      summary: Reset page
-      responses:
-        "200": {$ref: "#/components/responses/Page"}
-        "302": {$ref: "#/components/responses/LoginRedirect"}
 components:
   securitySchemes:
     bearerAuth:
@@ -885,16 +803,6 @@ components:
             properties:
               status: {type: string, const: power_off}
               result: {type: string, const: success}
-    Page:
-      description: Gzip-compressed HTML.
-      content:
-        text/html:
-          schema: {type: string}
-    LoginRedirect:
-      description: No valid session; redirects to `/login`.
-      headers:
-        Location:
-          schema: {type: string, const: /login}
   schemas:
     Success:
       type: object

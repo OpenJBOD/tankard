@@ -1,0 +1,8 @@
+[tools]
+just = "1.59.0"
+node = "26"
+"npm:@redocly/cli" = "1.34.5"
+# Schemathesis: property-based response-contract tester; mise's pipx backend
+# resolves through uv, the estate's Python installer.
+"pipx:schemathesis" = "4.34.3"
+uv = "0.13.9"

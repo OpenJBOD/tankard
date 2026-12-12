@@ -25,4 +25,4 @@ ureq = "3"
 [dev-dependencies]
 tank-mock = { path = "../tank-mock" }
 rcgen = { version = "=0.14.10", default-features = false, features = ["crypto", "ring"] }
-rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "=0.23.47", default-features = false, features = ["ring", "std", "tls12"] }

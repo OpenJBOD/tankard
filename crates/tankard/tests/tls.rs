@@ -5,6 +5,8 @@
 mod common;
 use common::Rig;
 use rustls::SupportedProtocolVersion;
+// drop this allow once aws-lc darwin link passes or rustls 0.24 lands.
+#[allow(deprecated)]
 use rustls::crypto::ring::{default_provider, sign::any_supported_type};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
@@ -37,6 +39,7 @@ impl Ident {
         Pin::of_cert(&self.cert).unwrap().to_string()
     }
 
+    #[allow(deprecated)]
     fn signer(&self) -> Arc<dyn rustls::sign::SigningKey> {
         let der = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(self.key.clone()));
         any_supported_type(&der).unwrap()
@@ -53,6 +56,7 @@ impl ResolvesServerCert for Resolver {
     }
 }
 
+#[allow(deprecated)]
 fn serve(cert: &Ident, key: &Ident, versions: &[&'static SupportedProtocolVersion]) -> Mock {
     let ck = CertifiedKey::new(vec![cert.cert.clone()], key.signer());
     let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(default_provider()))

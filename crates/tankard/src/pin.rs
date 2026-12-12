@@ -180,6 +180,8 @@ pub struct PinConnector {
 }
 
 impl PinConnector {
+    // drop this allow once aws-lc darwin link passes or rustls 0.24 lands.
+    #[allow(deprecated)]
     pub fn new(pin: Pin) -> PinConnector {
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let config = rustls::ClientConfig::builder_with_provider(provider.clone())

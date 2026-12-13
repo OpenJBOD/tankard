@@ -453,3 +453,30 @@ fn a_post_with_no_good_reply_still_gets_a_hand_back() {
     tick(&r, &mut d);
     assert_eq!(sets(&r), [100]);
 }
+
+#[test]
+fn the_mock_expires_a_silent_host() {
+    let r = capable();
+    r.mock.set_env(TIMEOUT, Some(json!(1)));
+    let url = r.mock.url();
+    let tls = TlsSection::http();
+    let reader = Reader::new(&url, "tok-a", &tls).unwrap();
+    let writer = FanWriter::new(&url, "tok-a", &tls).unwrap();
+    let fan = || {
+        let f = reader.fan().unwrap();
+        (f.control.unwrap().mode, f.pwm.percent)
+    };
+    let expired = ("external-expired".to_owned(), 40);
+    let held = ("external".to_owned(), 60);
+    assert_eq!(fan(), expired, "no set since boot");
+    writer.fan_set(60).unwrap();
+    assert_eq!(fan(), held);
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(fan(), expired);
+    writer.fan_set(60).unwrap();
+    assert_eq!(fan(), held);
+    r.mock.reboot();
+    assert_eq!(fan(), expired, "a reboot forgets the last set");
+    r.mock.set_env(TIMEOUT, Some(json!(0)));
+    assert_eq!(fan().0, "external", "0 never expires");
+}

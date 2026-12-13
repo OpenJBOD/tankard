@@ -1,5 +1,5 @@
 //! Stateful mock of the Tank HTTP API for tests: bearer auth, power, the whole
-//! `environment` block, duty and uptime. Every request is logged. Faults are
+//! `environment` block, duty, uptime and external-control expiry. Every request is logged. Faults are
 //! injected with methods (`reboot`, `set_fail500`, `set_fan_set_fail`, `set_drop`, ...).
 //! Plain HTTP, or HTTPS with a caller-supplied rustls server config.
 
@@ -75,6 +75,8 @@ struct State {
     power_state: Option<String>,
     beacon: bool,
     duty_percent: u8,
+    /// Last successful fan set since boot, for `fan_external_timeout_s`.
+    fan_set_at: Option<Instant>,
     board_temp: f64,
     temp_source: String,
     boot: Instant,
@@ -175,6 +177,7 @@ impl Mock {
             power_state: None,
             beacon: false,
             duty_percent: 25,
+            fan_set_at: None,
             board_temp: 31.5,
             temp_source: "onboard".to_owned(),
             boot: Instant::now(),
@@ -361,6 +364,7 @@ impl Mock {
         s.boot = Instant::now();
         s.uptime_base_ms = 0;
         s.duty_percent = 25;
+        s.fan_set_at = None;
     }
 
     pub fn set_tach_valid(&self, on: bool) {
@@ -510,9 +514,24 @@ fn external(s: &State) -> bool {
         .unwrap_or(false)
 }
 
+/// A nonzero `fan_external_timeout_s` with no fan set inside it: the board's
+/// own curve has taken over.
+fn expired(s: &State) -> bool {
+    let secs = s
+        .environment
+        .get("fan_external_timeout_s")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    secs > 0
+        && s.fan_set_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(secs))
+}
+
 fn control_mode(s: &State) -> &'static str {
     if s.calibrating {
         "calibrating"
+    } else if external(s) && expired(s) {
+        "external-expired"
     } else if external(s) {
         "external"
     } else {
@@ -521,7 +540,11 @@ fn control_mode(s: &State) -> &'static str {
 }
 
 fn shown_duty(s: &State) -> u8 {
-    if external(s) { s.duty_percent } else { 40 }
+    if external(s) && !expired(s) {
+        s.duty_percent
+    } else {
+        40
+    }
 }
 
 /// 400 in the `{status, error}` shape (fan, settings).
@@ -714,6 +737,7 @@ fn route(
                 return bad();
             };
             s.admin.push(Admin::FanSet { percent: pct });
+            s.fan_set_at = Some(Instant::now());
             if external(s) {
                 s.duty_percent = pct.min(100);
             }

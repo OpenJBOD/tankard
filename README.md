@@ -19,7 +19,7 @@ tankard_fan_target_percent{tank="shelf-a"} 42
 ...
 ```
 
-**Status: early, pre-releases only.** The daemon is in shadow mode: it exports the fan target but never sets the fan. If it did, a daemon that dies would leave the fan stuck at its last speed on Tank v1.0.0-rc. Tank `main` can take the fan back after a timeout ([#12](https://github.com/OpenJBOD/tank/pull/12)), but that is off by default and in no release yet.
+**Status: early, pre-releases only.** By default the daemon is in shadow mode: it exports the fan target but never sets the fan. `fan.mode = "drive"` sets it, and is refused unless the board takes the fan back from a silent host; otherwise a daemon that dies would leave the fan stuck at its last speed. Tank `main` can do that ([#12](https://github.com/OpenJBOD/tank/pull/12)), but it is off by default and in no release yet. Drive mode has not turned a real fan yet. [DESIGN.md](DESIGN.md) has the conditions.
 
 ## Requirements
 
@@ -32,7 +32,7 @@ tankard_fan_target_percent{tank="shelf-a"} 42
 | Tank firmware | Works |
 |---|---|
 | `main`, checked at `5a8ec11` | yes |
-| v1.0.0-rc | yes, without fan mode, board target and tach validity |
+| v1.0.0-rc | shadow mode only, without fan mode, board target and tach validity |
 | v0.9.9 and older, MicroPython | no, they have no API tokens |
 
 v1.0.0-rc and `main` both call themselves 1.0.0; the `build` label of `openjbod_info` tells them apart. Both have a bug that can hang the board right after a reboot until power is cut; the fix is proposed in [#20](https://github.com/OpenJBOD/tank/pull/20).
@@ -140,7 +140,7 @@ Exit codes: 0 ok, 1 error (also a token rejected during `wait`), 2 usage, 3 powe
 
 ## More
 
-- [contrib/alerts.yml](contrib/alerts.yml): Prometheus rules for a board that does not answer, a stopped daemon or failed scrape, a stopped or faulty fan, and an unreadable fan controller or drive.
+- [contrib/alerts.yml](contrib/alerts.yml): Prometheus rules for a board that does not answer, a stopped daemon or failed scrape, a stopped or faulty fan, an unreadable fan controller or drive, and a drive mode that is not driving.
 - [contrib/alerts-absent.yml](contrib/alerts-absent.yml): a rule for a board that never reported. Copy it once per board and set the name.
 - [contrib/tankard.example.toml](contrib/tankard.example.toml): every config key.
 - [DESIGN.md](DESIGN.md): architecture and decisions.

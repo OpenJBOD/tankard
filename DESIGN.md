@@ -1,13 +1,13 @@
 # tankard: design
 
-A host-side daemon and CLI for [OpenJBOD](https://github.com/OpenJBOD) boards running the Tank firmware. v0.1 is shadow mode: it reads the board and drives, exports metrics, and computes the fan target but never writes it. Power changes come from the CLI only, behind a guard. Apache-2.0, matching Tank; clean-room, with no code from GPL or AGPL fan tools.
+A host-side daemon and CLI for [OpenJBOD](https://github.com/OpenJBOD) boards running the Tank firmware. By default it runs in shadow mode: it reads the board and drives, exports metrics, and computes the fan target without writing it. `fan.mode = "drive"` writes it, on firmware that can time out a silent host. Power changes come from the CLI only, behind a guard. Apache-2.0, matching Tank; clean-room, with no code from GPL or AGPL fan tools.
 
 ## Architecture
 - One Cargo workspace. `crates/tankard` is a lib plus bin (client, config, fan, smart, guard, metrics, serve, daemon, cli). `crates/tank-mock` is a stateful Tank model for tests (`publish = false`).
 - One process per board, `tankard@<name>.service`. Everything per board hangs off `<name>`: `/etc/tankard/<name>.toml`, `LoadCredential=` of the token, its own metrics port or `tankard-<name>.prom`, and a host drop-in from `check-config --dropin`.
 - The daemon polls the board every 10 s and starts a smartctl round every 60 s on its own thread, so a slow drive holds up neither the poll nor the systemd watchdog. Each poll computes the fan target and renders the metrics text once, for either or both outputs: `GET /metrics` on `metrics.listen`, and a textfile in `metrics.dir`, written atomically (temp file, then rename).
 - The listener has its own thread and only ever reads the last rendered text, so a scrape contacts neither the board nor a drive, and a slow scraper holds up neither the poll nor the watchdog. It serves one connection at a time, each with 2 s in total and an 8 KiB request head. Until the first poll ends it answers 503.
-- The daemon holds a `client::Reader`, which has no write methods, so a write from the daemon fails to compile.
+- The daemon holds a `client::Reader`, which has no write methods. Drive mode adds a `client::FanWriter`, whose only method is `fan_set`, so any other write from the daemon fails to compile.
 - The client is typed for the whole Tank API, bearer token only, never cookies. Types are lenient on unknown fields and strict on fields we read, except the fan fields that v1.0.0-rc does not send.
 
 ## Invariants
@@ -20,7 +20,9 @@ A host-side daemon and CLI for [OpenJBOD](https://github.com/OpenJBOD) boards ru
 - Tankard never pages or notifies. The host alerts from metrics and exit codes.
 
 ## Decisions
-- Shadow only in v0.1. In v1.0.0-rc a dead host would freeze an external duty. Tank `main` has a timeout (`fan_external_timeout_s`, [#12](https://github.com/OpenJBOD/tank/pull/12)), but it is off by default and in no release yet; shadow data tunes the curve first. The unit therefore has no `ExecStopPost` and a stop needs no release.
+- Shadow is the default. In v1.0.0-rc a dead host freezes an external duty. Tank `main` has a timeout (`fan_external_timeout_s`, [#12](https://github.com/OpenJBOD/tank/pull/12)), but it is off by default and in no release yet; shadow data tunes the curve first.
+- Drive mode posts the target every tick as a heartbeat, only while a fresh settings read shows `environment.fan_external_timeout_s` (integer seconds) of at least three poll intervals, external control on and a stored calibration. It posts nothing while the board calibrates or the shelf is off. Losing any of these after driving leaves one accepted 100% write behind.
+- The daemon never writes persistent settings; enabling external control is the operator's step. The unit has no `ExecStopPost`: a release there would undo that step on every restart, and the board's timeout covers a stop.
 - A loopback listener is the main output, the textfile the alternative. The unit runs as an unprivileged `DynamicUser`, and a listener needs no directory that it shares and can write. A textfile outlives a dead daemon and goes on reporting its last values, while a failed scrape shows at once. The server is `serve.rs` on std only, with no HTTP dependency.
 - `metrics.listen` has no authentication or TLS, so an address that is not loopback needs `metrics.listen_beyond_loopback = true`. The unit's `IPAddressDeny=any` blocks loopback too, so the drop-in allows `localhost`; for any other address the operator adds the scraper's own `IPAddressAllow=`.
 - Metric names: `openjbod_` for values read from the board, `tankard_` for what tankard derives or observes (scrape state, drive temperatures, fan loop, reboots seen). Every series carries `tank="<name>"`. When the board cannot read its fan controller, `openjbod_fan_valid` is 0 and the other `openjbod_fan_*` series are absent, because the zeros it sends are not readings.

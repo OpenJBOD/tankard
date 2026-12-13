@@ -50,3 +50,9 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "smartctl cannot read {{ $labels.device }} on {{ $labels.tank }}"
+      - alert: FanNotDriving
+        expr: tankard_fan_driving == 0 and on (tank) openjbod_powered == 1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "fan drive mode is configured but not driving on {{ $labels.tank }}"

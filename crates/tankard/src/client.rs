@@ -512,6 +512,34 @@ impl Reader {
     }
 }
 
+/// The daemon's only write path, used in drive mode: `fan_set` and nothing else.
+///
+/// ```compile_fail,E0599
+/// let w = tankard::client::FanWriter::new("http://x", "t", &tankard::config::TlsSection::http()).unwrap();
+/// w.set_power(true);
+/// ```
+///
+/// ```compile_fail,E0599
+/// let w = tankard::client::FanWriter::new("http://x", "t", &tankard::config::TlsSection::http()).unwrap();
+/// w.post_environment(todo!());
+/// ```
+pub struct FanWriter(Client);
+
+impl FanWriter {
+    pub fn new(base: &str, token: &str, tls: &TlsSection) -> Res<FanWriter> {
+        Client::new(base, token, tls).map(FanWriter)
+    }
+
+    /// Ok only when the board says it took the value.
+    pub fn fan_set(&self, percent: u8) -> Res<()> {
+        let status = self.0.fan_set(percent)?.status;
+        if status != "fan_set_success" {
+            return Err(err(format!("POST /api/fan/set: status {status:?}")));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod power_tests {
     use super::PowerState;

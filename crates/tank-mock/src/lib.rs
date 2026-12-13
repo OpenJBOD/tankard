@@ -1,6 +1,6 @@
 //! Stateful mock of the Tank HTTP API for tests: bearer auth, power, the whole
 //! `environment` block, duty and uptime. Every request is logged. Faults are
-//! injected with methods (`reboot`, `set_fail500`, `set_drop`, `set_silent`).
+//! injected with methods (`reboot`, `set_fail500`, `set_fan_set_fail`, `set_drop`, ...).
 //! Plain HTTP, or HTTPS with a caller-supplied rustls server config.
 
 use serde_json::{Map, Value, json};
@@ -87,6 +87,9 @@ struct State {
     fail500: bool,
     fan_fail500: bool,
     info_fail500: bool,
+    settings_fail500: bool,
+    fan_set_fail: Option<u16>,
+    calibrating: bool,
     tach_valid: bool,
     fan_valid: bool,
     drop_conn: bool,
@@ -193,6 +196,9 @@ impl Mock {
             fail500: false,
             fan_fail500: false,
             info_fail500: false,
+            settings_fail500: false,
+            fan_set_fail: None,
+            calibrating: false,
             tach_valid: true,
             fan_valid: true,
             drop_conn: false,
@@ -303,6 +309,34 @@ impl Mock {
             .insert("use_external_fan_control".into(), json!(on));
     }
 
+    /// Set or, with `None`, remove one `environment` key.
+    pub fn set_env(&self, key: &str, value: Option<Value>) {
+        let mut s = self.st();
+        match value {
+            Some(v) => s.environment.insert(key.to_owned(), v),
+            None => s.environment.remove(key),
+        };
+    }
+
+    /// Fail only `GET /api/settings`.
+    pub fn set_settings_fail(&self, on: bool) {
+        self.st().settings_fail500 = on;
+    }
+
+    /// Answer `POST /api/fan/set` with this code and an error status.
+    pub fn set_fan_set_fail(&self, code: Option<u16>) {
+        self.st().fan_set_fail = code;
+    }
+
+    /// `active_source` of `/api/temp`; "none" reads 0.0, as with no working probe.
+    pub fn set_temp_source(&self, source: &str) {
+        self.st().temp_source = source.to_owned();
+    }
+
+    pub fn set_calibrating(&self, on: bool) {
+        self.st().calibrating = on;
+    }
+
     pub fn set_powered(&self, on: bool) {
         self.st().powered = on;
     }
@@ -314,11 +348,6 @@ impl Mock {
 
     pub fn powered(&self) -> bool {
         self.st().powered
-    }
-
-    /// `active_source` of `/api/temp`; "none" reads 0.0, as with no working probe.
-    pub fn set_temp_source(&self, source: &str) {
-        self.st().temp_source = source.to_owned();
     }
 
     pub fn set_board_temp(&self, c: f64) {
@@ -479,6 +508,16 @@ fn external(s: &State) -> bool {
         .get("use_external_fan_control")
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+fn control_mode(s: &State) -> &'static str {
+    if s.calibrating {
+        "calibrating"
+    } else if external(s) {
+        "external"
+    } else {
+        "auto"
+    }
 }
 
 fn shown_duty(s: &State) -> u8 {
@@ -654,9 +693,13 @@ fn route(
                     "tach_valid": s.tach_valid, "fault": !s.tach_valid, "stall": !s.tach_valid,
                     "spin_fail": false, "drive_fail": false, "watchdog": false, "status_reg": 0},
                 "tach": {"pulses_per_rev": 2, "edges": 5, "edges_auto": true, "range": 1, "min_rpm": 500},
-                "control": {"mode": if external(s) { "external" } else { "auto" }, "target_percent": 40, "min_drive_percent": 0},
+                "control": {"mode": control_mode(s), "target_percent": 40, "min_drive_percent": 0},
                 "initialized": true
             }),
+        ),
+        ("POST", "/api/fan/set") if s.fan_set_fail.is_some() => js(
+            s.fan_set_fail.unwrap_or(500),
+            json!({"status": "fan_set_error", "error": "Failed to set fan speed"}),
         ),
         ("POST", "/api/fan/set") => {
             let pct = match (form_field(body, "duty"), form_field(body, "percent")) {
@@ -708,6 +751,7 @@ fn route(
                 _ => js(202, json!({"status": "calibration_started"})),
             }
         }
+        ("GET", "/api/settings") if s.settings_fail500 => js(500, json!({"status": "error"})),
         ("GET", "/api/settings") => {
             let mut all = s.other_settings.clone();
             all.insert("environment".into(), Value::Object(s.environment.clone()));

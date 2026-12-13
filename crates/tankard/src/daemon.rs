@@ -58,6 +58,9 @@ pub struct Daemon<'a> {
     failing: BTreeMap<&'static str, String>,
 }
 
+/// A silent host must not hold a duty for longer than this.
+const MAX_EXTERNAL_TIMEOUT_S: u64 = 300;
+
 pub(crate) fn log(level: u8, msg: &str) {
     eprintln!("<{level}>tankard: {msg}");
 }
@@ -78,7 +81,7 @@ pub(crate) fn news(
 }
 
 /// Why drive mode must not run against these settings; `None` when it may.
-/// `tick` is the poll interval, so the board's timeout spans three posts.
+/// `tick` is the poll interval, so the board's timeout spans at least three posts.
 fn drive_refusal(env: Option<&Environment>, tick: Duration) -> Option<&'static str> {
     let Some(env) = env else {
         return Some("board settings unknown");
@@ -89,6 +92,9 @@ fn drive_refusal(env: Option<&Environment>, tick: Duration) -> Option<&'static s
     };
     if u128::from(timeout) * 1000 < 3 * tick.as_millis() {
         return Some("fan_external_timeout_s is shorter than three poll intervals");
+    }
+    if timeout > MAX_EXTERNAL_TIMEOUT_S {
+        return Some("fan_external_timeout_s is longer than 300 seconds");
     }
     if !env.use_external_fan_control {
         return Some("external fan control is off");

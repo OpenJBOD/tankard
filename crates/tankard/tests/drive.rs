@@ -190,6 +190,18 @@ fn refuses_a_timeout_under_three_ticks() {
 }
 
 #[test]
+fn refuses_a_timeout_over_300_seconds() {
+    for long in [301, 86400] {
+        let r = capable();
+        r.mock.set_env(TIMEOUT, Some(json!(long)));
+        assert_refused(&r);
+    }
+    let r = capable();
+    r.mock.set_env(TIMEOUT, Some(json!(300)));
+    assert_eq!(posted(&r), 42);
+}
+
+#[test]
 fn refuses_a_timeout_that_is_not_whole_seconds() {
     for bad in [
         json!("60"),
@@ -351,13 +363,17 @@ fn an_unpowered_shelf_gets_no_writes() {
 #[test]
 fn losing_the_capability_leaves_the_fan_at_full() {
     type Toggle = fn(&Rig, bool);
-    let losses: [(&str, Toggle); 5] = [
+    let losses: [(&str, Toggle); 6] = [
         ("key gone", |r, lost| {
             r.mock.set_env(TIMEOUT, (!lost).then(|| json!(30)))
         }),
         ("timeout short", |r, lost| {
             r.mock
                 .set_env(TIMEOUT, Some(json!(if lost { 5 } else { 30 })))
+        }),
+        ("timeout long", |r, lost| {
+            r.mock
+                .set_env(TIMEOUT, Some(json!(if lost { 301 } else { 30 })))
         }),
         ("external off", |r, lost| r.mock.set_external(!lost)),
         ("calibration gone", |r, lost| {

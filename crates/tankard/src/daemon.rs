@@ -1,12 +1,14 @@
-//! The daemon: poll, metrics, shadow fan loop. Holds a `Reader`, so it cannot write.
+//! The daemon: poll, metrics, fan loop. Holds a `Reader`, so it cannot write;
+//! drive mode adds a `FanWriter`, which can only set the fan.
 
-use crate::client::{self, DeviceInfo, Reader};
-use crate::config::Config;
+use crate::client::{self, DeviceInfo, Environment, FanWriter, Reader};
+use crate::config::{Config, FanMode};
 use crate::fan::{self, Controller, Params, interpolate};
 use crate::metrics::{self, FanShadow, Snapshot};
 use crate::serve::{self, Page};
 use crate::smart::{self, Poller, Reading};
-use std::collections::BTreeMap;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy)]
@@ -40,7 +42,14 @@ pub struct Daemon<'a> {
     last_smart: Option<Instant>,
     /// Why each unknown drive is unknown, as last logged.
     unread: BTreeMap<String, String>,
-    tank_curve: Option<Vec<(f64, f64)>>,
+    environment: Option<Environment>,
+    writer: Option<FanWriter>,
+    /// A target may be on the board and has not been handed back at 100.
+    holding: bool,
+    refusal: Option<&'static str>,
+    set_failed: bool,
+    /// Drives seen since the shelf was last off (drive mode).
+    known_drives: BTreeSet<String>,
     prev_uptime: Option<u64>,
     reboots_seen: u64,
     board_ok: Option<bool>,
@@ -66,6 +75,35 @@ pub(crate) fn news(
         }
         Some(e) => failing.insert(what, e.to_owned()).as_deref() != Some(e),
     }
+}
+
+/// Why drive mode must not run against these settings; `None` when it may.
+/// `tick` is the poll interval, so the board's timeout spans three posts.
+fn drive_refusal(env: Option<&Environment>, tick: Duration) -> Option<&'static str> {
+    let Some(env) = env else {
+        return Some("board settings unknown");
+    };
+    let int = |key: &str| env.other.get(key).and_then(Value::as_u64);
+    let Some(timeout) = int("fan_external_timeout_s") else {
+        return Some("board does not advertise an integer fan_external_timeout_s");
+    };
+    if u128::from(timeout) * 1000 < 3 * tick.as_millis() {
+        return Some("fan_external_timeout_s is shorter than three poll intervals");
+    }
+    if !env.use_external_fan_control {
+        return Some("external fan control is off");
+    }
+    if !int("fan_cal_min_spin_percent").is_some_and(|v| (1..=100).contains(&v)) {
+        return Some("no stored fan calibration");
+    }
+    None
+}
+
+/// What the board's own loop would command at `temp`; `None` when unknown.
+fn board_floor(env: Option<&Environment>, temp: Option<f64>) -> Option<f64> {
+    let env = env?;
+    let min_drive = env.other.get("fan_min_drive_percent")?.as_u64()?;
+    Some(interpolate(&env.curve_points(), temp?).max(min_drive as f64))
 }
 
 impl<'a> Daemon<'a> {
@@ -95,13 +133,24 @@ impl<'a> Daemon<'a> {
             drives_at: None,
             last_smart: None,
             unread: BTreeMap::new(),
-            tank_curve: None,
+            environment: None,
+            writer: None,
+            holding: false,
+            refusal: None,
+            set_failed: false,
+            known_drives: BTreeSet::new(),
             prev_uptime: None,
             reboots_seen: 0,
             board_ok: None,
             firmware: None,
             failing: BTreeMap::new(),
         })
+    }
+
+    /// Kept only when `fan.mode = "drive"`.
+    pub fn with_writer(mut self, writer: FanWriter) -> Daemon<'a> {
+        self.writer = (self.cfg.fan.mode == FanMode::Drive).then_some(writer);
+        self
     }
 
     /// Log a failed board read once, and again only when the error changes.
@@ -142,6 +191,7 @@ impl<'a> Daemon<'a> {
         self.take_round(Duration::ZERO);
         if powered == Some(false) {
             self.drives.clear();
+            self.known_drives.clear();
             self.drives_at = None;
             self.last_smart = None;
         } else if !self.smart.busy()
@@ -150,9 +200,9 @@ impl<'a> Daemon<'a> {
                 .is_none_or(|t| now.duration_since(t) >= self.intervals.smart)
         {
             self.last_smart = Some(now);
-            if status.is_some() {
+            if status.is_some() && self.writer.is_none() {
                 match self.client.settings() {
-                    Ok(s) => self.tank_curve = Some(s.environment.curve_points()),
+                    Ok(s) => self.environment = Some(s.environment),
                     Err(e) => log(4, &format!("settings read failed: {e}")),
                 }
             }
@@ -182,7 +232,15 @@ impl<'a> Daemon<'a> {
         }
         beat();
 
-        let (mut board_temp, mut tach_valid) = (None, None);
+        if self.writer.is_some() {
+            // Fresh every tick: a cached block could outlive the capability.
+            self.environment = None;
+            if status.is_some() {
+                let r = self.client.settings();
+                self.environment = self.note("settings", r).map(|s| s.environment);
+            }
+        }
+        let (mut board_temp, mut tach_valid, mut calibrating) = (None, None, false);
         if status.is_some() {
             let r = self.client.temp();
             // The board answers 0.0 with source "none" when no probe reads.
@@ -191,15 +249,15 @@ impl<'a> Daemon<'a> {
                 .filter(|t| matches!(t.active_source.as_str(), "onboard" | "header" | "rp2040"))
                 .map(|t| t.active_temperature);
             let r = self.client.fan();
-            tach_valid = self.note("fan", r).and_then(|f| f.fan.tach_valid);
+            if let Some(f) = self.note("fan", r) {
+                tach_valid = f.fan.tach_valid;
+                calibrating = f.control.is_some_and(|c| c.mode == "calibrating");
+            }
         }
-        let floor = match (&self.tank_curve, board_temp) {
-            (Some(c), Some(t)) => Some(interpolate(c, t)),
-            _ => None,
-        };
+        let floor = board_floor(self.environment.as_ref(), board_temp);
         let readings: Vec<Reading> = self.drives.iter().map(|(_, r)| *r).collect();
         let cool = self.controller.curve().lowest_temp();
-        let (target, mode) = if powered == Some(false) {
+        let (mut target, mut mode) = if powered == Some(false) {
             (self.cfg.fan.min_percent, "unpowered")
         } else {
             (
@@ -207,6 +265,11 @@ impl<'a> Daemon<'a> {
                 "shadow",
             )
         };
+        let driving = self.drive(powered, calibrating, &mut target);
+        if driving == Some(true) {
+            mode = "drive";
+        }
+        beat();
         let fan = FanShadow {
             inputs: self
                 .drives
@@ -230,6 +293,7 @@ impl<'a> Daemon<'a> {
                 drives: &self.drives,
                 fan: &fan,
                 reboots_seen: self.reboots_seen,
+                driving,
             },
         );
         self.page.set(&body);
@@ -239,13 +303,67 @@ impl<'a> Daemon<'a> {
         }
     }
 
+    /// Post this round's duty. `None` in shadow mode, else whether the board
+    /// took the computed target.
+    fn drive(&mut self, powered: Option<bool>, calibrating: bool, target: &mut u8) -> Option<bool> {
+        let writer = self.writer.as_ref()?;
+        let refusal = drive_refusal(self.environment.as_ref(), self.intervals.board)
+            .or(calibrating.then_some("board is calibrating"));
+        if refusal != self.refusal {
+            match refusal {
+                Some(r) => log(4, &format!("fan drive refused: {r}")),
+                None => log(6, "fan drive resumed"),
+            }
+            self.refusal = refusal;
+        }
+        let send = match refusal {
+            // A write would disturb the sweep; the board owns the fan meanwhile.
+            _ if calibrating => None,
+            // Never leave a lower duty behind on a board that may not expire it.
+            Some(_) => self.holding.then_some(100),
+            // Unpowered: stop posting and let the board's timeout take over.
+            None => (powered != Some(false)).then_some(*target),
+        };
+        let Some(percent) = send else {
+            return Some(false);
+        };
+        *target = percent;
+        // Set before the reply: a lost one may still have landed.
+        self.holding = true;
+        let sent = writer.fan_set(percent);
+        match &sent {
+            Ok(()) => {
+                if self.set_failed {
+                    log(6, "fan set recovered");
+                }
+                self.holding = refusal.is_none();
+            }
+            Err(e) if !self.set_failed => log(3, &format!("fan set failed: {e}")),
+            Err(_) => {}
+        }
+        self.set_failed = sent.is_err();
+        Some(sent.is_ok() && refusal.is_none())
+    }
+
     /// Take over the smartctl round that ended. One asked for before a power off is dropped.
     fn take_round(&mut self, wait: Duration) {
-        let Some(round) = self.smart.finished(wait) else {
+        let Some(mut round) = self.smart.finished(wait) else {
             return;
         };
         if self.last_smart != Some(round.started) {
             return;
+        }
+        if self.writer.is_some() {
+            // A drive that vanished while powered is unknown, not gone.
+            let found = round.drives.iter().map(|(name, _)| name.clone());
+            self.known_drives
+                .extend(found.filter(|n| !self.cfg.smart.devices.contains(n)));
+            for gone in &self.known_drives {
+                if !round.drives.iter().any(|(n, _)| n == gone) {
+                    round.drives.push((gone.clone(), Reading::Unknown));
+                    round.failed.insert(gone.clone(), "no longer there".into());
+                }
+            }
         }
         for line in new_failures(&self.unread, &round.failed) {
             log(4, &line);
@@ -275,7 +393,8 @@ fn new_failures(before: &BTreeMap<String, String>, now: &BTreeMap<String, String
 /// WATCHDOG at every poll, however long smartctl takes.
 pub fn run(name: &str, cfg: &Config, token: &str, intervals: Intervals) -> Result<(), String> {
     let client = Reader::new(&cfg.tank.url, token, &cfg.tls).map_err(|e| e.to_string())?;
-    let mut d = Daemon::new(name, cfg, client, intervals)?;
+    let writer = FanWriter::new(&cfg.tank.url, token, &cfg.tls).map_err(|e| e.to_string())?;
+    let mut d = Daemon::new(name, cfg, client, intervals)?.with_writer(writer);
     if let Some(dir) = &cfg.metrics.dir {
         metrics::probe(dir, name)
             .map_err(|e| format!("cannot write to metrics.dir {}: {e}", dir.display()))?;

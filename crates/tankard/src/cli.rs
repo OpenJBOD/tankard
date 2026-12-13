@@ -25,7 +25,7 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Cmd {
-    /// Run the daemon (poll, metrics, shadow fan loop).
+    /// Run the daemon (poll, metrics, fan loop).
     Run,
     /// Print board status.
     Status,
@@ -146,7 +146,8 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, String> {
             }
         }
         Cmd::Run => {
-            // SIGTERM's default action is safe: shadow mode holds no board state.
+            // SIGTERM's default action is safe: shadow mode holds no board state,
+            // and drive mode requires a board that times a silent host out.
             daemon::run(&name, &cfg, &token()?, daemon::Intervals::default())?;
         }
         Cmd::Status => {

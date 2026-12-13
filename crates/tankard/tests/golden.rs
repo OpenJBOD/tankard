@@ -26,7 +26,7 @@ fn metrics_match_golden() {
     let fan = FanShadow {
         inputs: vec![("ata-D1".into(), 34.0), ("ata-D2".into(), 30.0)],
         target_percent: 42,
-        mode: "shadow",
+        mode: "drive",
     };
     let got = render(
         "shelf-a",
@@ -38,6 +38,7 @@ fn metrics_match_golden() {
             drives: &drives,
             fan: &fan,
             reboots_seen: 1,
+            driving: Some(true),
         },
     );
     let path = format!("{}/tests/golden/metrics.prom", env!("CARGO_MANIFEST_DIR"));

@@ -1,0 +1,436 @@
+//! Drive mode against tank-mock: when the daemon may write, and what.
+#![cfg(unix)]
+
+mod common;
+use common::{Rig, kill, series};
+use serde_json::{Value, json};
+use std::time::{Duration, Instant};
+use tank_mock::Admin;
+use tankard::{
+    client::{FanWriter, Reader},
+    config::{Config, TlsSection},
+    daemon::{Daemon, Intervals},
+};
+
+const TIMEOUT: &str = "fan_external_timeout_s";
+const CAL: &str = "fan_cal_min_spin_percent";
+
+/// Everything drive mode needs, so each test breaks exactly one thing. One
+/// drive at 30 C and a board at 31.5 C give a target of 42, the board's curve.
+fn capable() -> Rig {
+    let r = Rig::new("a", "tok-a");
+    r.drive("ata-D1", Some(&Rig::temp_json(30)));
+    r.mock.set_external(true);
+    r.mock.set_env(TIMEOUT, Some(json!(30)));
+    r
+}
+
+fn set_mode(r: &Rig, mode: &str) {
+    let text = std::fs::read_to_string(&r.cfg).unwrap();
+    std::fs::write(&r.cfg, format!("{text}mode = \"{mode}\"\n")).unwrap();
+}
+
+fn load(r: &Rig, mode: Option<&str>) -> Config {
+    if let Some(m) = mode {
+        set_mode(r, m);
+    }
+    Config::load(&r.cfg).unwrap()
+}
+
+/// A daemon handed a writer, at the real 10 s poll interval (`tick` never sleeps).
+fn daemon<'a>(r: &Rig, cfg: &'a Config) -> Daemon<'a> {
+    let url = r.mock.url();
+    let tls = TlsSection::http();
+    let reader = Reader::new(&url, "tok-a", &tls).unwrap();
+    let writer = FanWriter::new(&url, "tok-a", &tls).unwrap();
+    Daemon::new("a", cfg, reader, Intervals::default())
+        .unwrap()
+        .with_writer(writer)
+}
+
+fn tick(r: &Rig, d: &mut Daemon) -> String {
+    tick_at(r, d, Instant::now())
+}
+
+fn tick_at(r: &Rig, d: &mut Daemon, now: Instant) -> String {
+    d.tick(now, 100, &mut || ()).unwrap();
+    std::fs::read_to_string(r.prom_file()).unwrap()
+}
+
+/// Tick at `now` until the smartctl round it starts shows in the metrics.
+#[track_caller]
+fn next_round(r: &Rig, d: &mut Daemon, now: Instant, arrived: impl Fn(&str) -> bool) -> String {
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let t = tick_at(r, d, now);
+        if arrived(&t) {
+            return t;
+        }
+        assert!(Instant::now() < end, "the round never arrived: {t}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn sets(r: &Rig) -> Vec<u8> {
+    r.mock
+        .admin()
+        .into_iter()
+        .filter_map(|a| match a {
+            Admin::FanSet { percent } => Some(percent),
+            _ => None,
+        })
+        .collect()
+}
+
+fn driving(t: &str) -> Option<String> {
+    series(t, "tankard_fan_driving")
+}
+
+fn mode(t: &str, m: &str) -> bool {
+    t.contains(&format!("tankard_fan_mode{{tank=\"a\",mode=\"{m}\"}} 1"))
+}
+
+#[track_caller]
+fn assert_refused(r: &Rig) {
+    let cfg = load(r, Some("drive"));
+    let mut d = daemon(r, &cfg);
+    for _ in 0..2 {
+        let t = tick(r, &mut d);
+        assert_eq!(driving(&t).as_deref(), Some("0"), "{t}");
+        assert!(mode(&t, "shadow"), "{t}");
+    }
+    assert!(r.mock.writes().is_empty(), "{:?}", r.mock.writes());
+}
+
+/// The target one drive-mode tick posts.
+#[track_caller]
+fn posted(r: &Rig) -> u8 {
+    let cfg = load(r, Some("drive"));
+    let t = tick(r, &mut daemon(r, &cfg));
+    assert_eq!(driving(&t).as_deref(), Some("1"), "{t}");
+    let s = sets(r);
+    assert_eq!(s.len(), 1, "{s:?}");
+    s[0]
+}
+
+#[test]
+fn shadow_never_writes_to_a_capable_board() {
+    for m in [None, Some("shadow")] {
+        let r = capable();
+        let cfg = load(&r, m);
+        let mut d = daemon(&r, &cfg);
+        for _ in 0..2 {
+            let t = tick(&r, &mut d);
+            assert!(mode(&t, "shadow"), "{t}");
+            assert_eq!(driving(&t), None, "{t}");
+        }
+        assert!(r.mock.writes().is_empty(), "{m:?}: {:?}", r.mock.writes());
+    }
+}
+
+#[test]
+fn the_binary_is_shadow_by_default() {
+    let r = capable();
+    let d = r.spawn_daemon();
+    let t = r.wait_prom(15, |t| t.contains("tankard_fan_target_percent"));
+    kill(d);
+    assert!(mode(&t, "shadow"), "{t}");
+    assert!(r.mock.writes().is_empty(), "{:?}", r.mock.writes());
+}
+
+#[test]
+fn the_binary_drives_when_configured() {
+    let r = capable();
+    set_mode(&r, "drive");
+    let d = r.spawn_daemon();
+    let t = r.wait_prom(15, |t| t.contains("tankard_fan_target_percent"));
+    kill(d);
+    assert_eq!(driving(&t).as_deref(), Some("1"), "{t}");
+    assert_eq!(sets(&r), [42]);
+}
+
+#[test]
+fn drive_posts_every_tick_and_nothing_else() {
+    let r = capable();
+    let before = r.mock.environment();
+    let cfg = load(&r, Some("drive"));
+    let mut d = daemon(&r, &cfg);
+    for _ in 0..3 {
+        let t = tick(&r, &mut d);
+        assert!(mode(&t, "drive"), "{t}");
+        assert_eq!(driving(&t).as_deref(), Some("1"));
+    }
+    assert_eq!(sets(&r), [42, 42, 42]);
+    assert!(
+        r.mock
+            .writes()
+            .iter()
+            .all(|w| w.method == "POST" && w.path == "/api/fan/set")
+    );
+    assert_eq!(r.mock.environment(), before);
+}
+
+#[test]
+fn refuses_without_the_timeout_key() {
+    let r = capable();
+    r.mock.set_env(TIMEOUT, None);
+    assert_refused(&r);
+}
+
+#[test]
+fn refuses_a_timeout_under_three_ticks() {
+    for short in [0, 10, 29] {
+        let r = capable();
+        r.mock.set_env(TIMEOUT, Some(json!(short)));
+        assert_refused(&r);
+    }
+    let r = capable();
+    r.mock.set_env(TIMEOUT, Some(json!(30)));
+    assert_eq!(posted(&r), 42);
+}
+
+#[test]
+fn refuses_a_timeout_that_is_not_whole_seconds() {
+    for bad in [
+        json!("60"),
+        json!(60.5),
+        json!(-60),
+        json!(true),
+        Value::Null,
+    ] {
+        let r = capable();
+        r.mock.set_env(TIMEOUT, Some(bad));
+        assert_refused(&r);
+    }
+}
+
+#[test]
+fn refuses_without_external_control() {
+    let r = capable();
+    r.mock.set_external(false);
+    assert_refused(&r);
+}
+
+#[test]
+fn refuses_without_a_stored_calibration() {
+    for bad in [None, Some(json!(0)), Some(json!(101)), Some(json!("15"))] {
+        let r = capable();
+        r.mock.set_env(CAL, bad);
+        assert_refused(&r);
+    }
+}
+
+#[test]
+fn refuses_when_settings_are_unreadable() {
+    let r = capable();
+    r.mock.set_settings_fail(true);
+    assert_refused(&r);
+}
+
+#[test]
+fn a_calibrating_board_gets_no_writes() {
+    let r = capable();
+    r.mock.set_calibrating(true);
+    assert_refused(&r);
+
+    // Not even the hand-back after driving.
+    let r = capable();
+    let cfg = load(&r, Some("drive"));
+    let mut d = daemon(&r, &cfg);
+    tick(&r, &mut d);
+    r.mock.set_calibrating(true);
+    r.mock.set_env(TIMEOUT, None);
+    tick(&r, &mut d);
+    assert_eq!(sets(&r), [42]);
+    r.mock.set_calibrating(false);
+    tick(&r, &mut d);
+    assert_eq!(sets(&r), [42, 100]);
+}
+
+#[test]
+fn never_quieter_than_the_board_curve() {
+    // Own curve gives 20 at 30 C; the board's curve at 31.5 C gives 41.5.
+    assert_eq!(posted(&capable()), 42);
+}
+
+#[test]
+fn never_below_the_board_min_drive() {
+    let r = capable();
+    r.mock.set_env("fan_min_drive_percent", Some(json!(55)));
+    assert_eq!(posted(&r), 55);
+}
+
+#[test]
+fn never_below_min_percent_and_never_above_100() {
+    let flat = |pct: u8| json!([{"temperature": 20.0, "fan_percent": pct}, {"temperature": 90.0, "fan_percent": pct}]);
+    let r = capable();
+    r.mock.set_env("fan_curve", Some(flat(0)));
+    assert_eq!(posted(&r), 20);
+    let r = capable();
+    r.mock.set_env("fan_curve", Some(flat(250)));
+    assert_eq!(posted(&r), 100);
+}
+
+#[test]
+fn an_unknown_drive_posts_full() {
+    let r = capable();
+    r.drive("ata-D2", None);
+    assert_eq!(posted(&r), 100);
+}
+
+#[test]
+fn an_unknown_board_temperature_posts_full() {
+    let r = capable();
+    r.mock.set_temp_source("none");
+    assert_eq!(posted(&r), 100);
+}
+
+#[test]
+fn an_unknown_min_drive_posts_full() {
+    let r = capable();
+    r.mock.set_env("fan_min_drive_percent", None);
+    assert_eq!(posted(&r), 100);
+}
+
+#[test]
+fn a_vanished_drive_posts_full_until_the_shelf_is_power_cycled() {
+    // The second drive is readable in one case and never was in the other.
+    for reading in [Some(Rig::temp_json(30)), None] {
+        let r = capable();
+        r.drive("ata-D2", reading.as_deref());
+        let cfg = load(&r, Some("drive"));
+        let mut d = daemon(&r, &cfg);
+        let t0 = Instant::now();
+        tick_at(&r, &mut d, t0);
+        std::fs::remove_file(r.byid.join("ata-D2")).unwrap();
+        r.drive("ata-D1", Some(&Rig::temp_json(31)));
+        let t = next_round(&r, &mut d, t0 + Duration::from_secs(60), |t| {
+            t.contains("tankard_drive_temp_celsius{tank=\"a\",device=\"ata-D1\"} 31")
+        });
+        assert_eq!(sets(&r).last(), Some(&100), "{t}");
+        assert!(t.contains("tankard_drive_read_ok{tank=\"a\",device=\"ata-D2\"} 0"));
+        r.mock.set_powered(false);
+        tick_at(&r, &mut d, t0 + Duration::from_secs(70));
+        r.mock.set_powered(true);
+        let t = tick_at(&r, &mut d, t0 + Duration::from_secs(80));
+        assert!(t.contains("ata-D1") && !t.contains("ata-D2"), "{t}");
+    }
+}
+
+#[test]
+fn a_pattern_with_no_match_is_forgotten_once_drives_appear() {
+    let r = capable();
+    std::fs::remove_file(r.byid.join("ata-D1")).unwrap();
+    let cfg = load(&r, Some("drive"));
+    let mut d = daemon(&r, &cfg);
+    let t0 = Instant::now();
+    tick_at(&r, &mut d, t0);
+    assert_eq!(sets(&r), [100]);
+    r.drive("ata-D1", Some(&Rig::temp_json(30)));
+    let t = next_round(&r, &mut d, t0 + Duration::from_secs(60), |t| {
+        t.contains("tankard_drive_temp_celsius")
+    });
+    assert!(!t.contains("ata-*"), "{t}");
+    assert_eq!(sets(&r).last(), Some(&95), "ramps down from 100");
+}
+
+#[test]
+fn an_unpowered_shelf_gets_no_writes() {
+    let r = capable();
+    r.mock.set_powered(false);
+    let cfg = load(&r, Some("drive"));
+    let t = tick(&r, &mut daemon(&r, &cfg));
+    assert!(mode(&t, "unpowered"), "{t}");
+    assert_eq!(driving(&t).as_deref(), Some("0"));
+    assert!(r.mock.writes().is_empty(), "{:?}", r.mock.writes());
+}
+
+#[test]
+fn losing_the_capability_leaves_the_fan_at_full() {
+    type Toggle = fn(&Rig, bool);
+    let losses: [(&str, Toggle); 5] = [
+        ("key gone", |r, lost| {
+            r.mock.set_env(TIMEOUT, (!lost).then(|| json!(30)))
+        }),
+        ("timeout short", |r, lost| {
+            r.mock
+                .set_env(TIMEOUT, Some(json!(if lost { 5 } else { 30 })))
+        }),
+        ("external off", |r, lost| r.mock.set_external(!lost)),
+        ("calibration gone", |r, lost| {
+            r.mock.set_env(CAL, Some(json!(if lost { 0 } else { 15 })))
+        }),
+        ("settings unreadable", |r, lost| {
+            r.mock.set_settings_fail(lost)
+        }),
+    ];
+    for (name, toggle) in losses {
+        let r = capable();
+        let cfg = load(&r, Some("drive"));
+        let mut d = daemon(&r, &cfg);
+        tick(&r, &mut d);
+        toggle(&r, true);
+        let t = tick(&r, &mut d);
+        assert_eq!(sets(&r), [42, 100], "{name}");
+        assert_eq!(driving(&t).as_deref(), Some("0"), "{name}");
+        assert!(mode(&t, "shadow"), "{name}: {t}");
+        tick(&r, &mut d);
+        assert_eq!(sets(&r), [42, 100], "{name}: one hand-back only");
+        toggle(&r, false);
+        let t = tick(&r, &mut d);
+        assert_eq!(driving(&t).as_deref(), Some("1"), "{name}: {t}");
+        assert_eq!(sets(&r).len(), 3, "{name}");
+    }
+}
+
+#[test]
+fn a_failed_set_is_not_driving_and_is_retried() {
+    // An HTTP error, and a 200 that reports an error.
+    for code in [500, 200] {
+        let r = capable();
+        r.mock.set_fan_set_fail(Some(code));
+        let cfg = load(&r, Some("drive"));
+        let mut d = daemon(&r, &cfg);
+        for _ in 0..2 {
+            let t = tick(&r, &mut d);
+            assert_eq!(driving(&t).as_deref(), Some("0"), "{code}: {t}");
+            assert!(mode(&t, "shadow"), "{code}: {t}");
+        }
+        assert_eq!(r.mock.writes().len(), 2, "{code}");
+        r.mock.set_fan_set_fail(None);
+        let t = tick(&r, &mut d);
+        assert_eq!(driving(&t).as_deref(), Some("1"), "{code}: {t}");
+        assert_eq!(sets(&r), [42]);
+    }
+}
+
+#[test]
+fn a_failed_hand_back_is_retried_until_it_lands() {
+    let r = capable();
+    let cfg = load(&r, Some("drive"));
+    let mut d = daemon(&r, &cfg);
+    tick(&r, &mut d);
+    r.mock.set_env(TIMEOUT, None);
+    r.mock.set_fan_set_fail(Some(500));
+    tick(&r, &mut d);
+    tick(&r, &mut d);
+    assert_eq!(r.mock.writes().len(), 3);
+    r.mock.set_fan_set_fail(None);
+    tick(&r, &mut d);
+    tick(&r, &mut d);
+    assert_eq!(sets(&r), [42, 100]);
+    assert_eq!(r.mock.writes().len(), 4);
+}
+
+#[test]
+fn a_post_with_no_good_reply_still_gets_a_hand_back() {
+    let r = capable();
+    r.mock.set_fan_set_fail(Some(500));
+    let cfg = load(&r, Some("drive"));
+    let mut d = daemon(&r, &cfg);
+    tick(&r, &mut d);
+    r.mock.set_fan_set_fail(None);
+    r.mock.set_env(TIMEOUT, None);
+    tick(&r, &mut d);
+    assert_eq!(sets(&r), [100]);
+}

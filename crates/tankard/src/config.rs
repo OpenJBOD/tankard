@@ -145,9 +145,21 @@ pub struct SmartSection {
     pub timeout_secs: u64,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FanMode {
+    /// Compute and export the target, never write it.
+    #[default]
+    Shadow,
+    /// Send the target to the board while the board can time it out.
+    Drive,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FanSection {
+    #[serde(default)]
+    pub mode: FanMode,
     pub curve: Vec<[f64; 2]>,
     pub min_percent: u8,
     pub hysteresis_c: f64,
@@ -473,10 +485,17 @@ max_drop_percent = 5
     }
 
     #[test]
-    fn fan_mode_is_an_unknown_field() {
-        let e =
-            Config::parse(&MINIMAL.replace("[fan]\n", "[fan]\nmode = \"shadow\"\n")).unwrap_err();
-        assert!(e.to_string().contains("unknown field `mode`"), "{e}");
+    fn fan_mode_defaults_to_shadow() {
+        let mode = |line: &str| {
+            Config::parse(&MINIMAL.replace("[fan]\n", &format!("[fan]\n{line}")))
+                .map(|c| c.fan.mode)
+        };
+        assert_eq!(mode("").unwrap(), FanMode::Shadow);
+        assert_eq!(mode("mode = \"shadow\"\n").unwrap(), FanMode::Shadow);
+        assert_eq!(mode("mode = \"drive\"\n").unwrap(), FanMode::Drive);
+        for bad in ["\"Drive\"", "\"auto\"", "true"] {
+            assert!(mode(&format!("mode = {bad}\n")).is_err(), "{bad}");
+        }
     }
 
     #[test]

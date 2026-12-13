@@ -263,9 +263,12 @@ fn never_below_the_board_min_drive() {
 #[test]
 fn never_below_min_percent_and_never_above_100() {
     let flat = |pct: u8| json!([{"temperature": 20.0, "fan_percent": pct}, {"temperature": 90.0, "fan_percent": pct}]);
+    // Raised above the 20 the own curve gives at 30 C, so only min_percent holds it.
     let r = capable();
+    let text = std::fs::read_to_string(&r.cfg).unwrap();
+    std::fs::write(&r.cfg, text.replace("min_percent = 20", "min_percent = 35")).unwrap();
     r.mock.set_env("fan_curve", Some(flat(0)));
-    assert_eq!(posted(&r), 20);
+    assert_eq!(posted(&r), 35);
     let r = capable();
     r.mock.set_env("fan_curve", Some(flat(250)));
     assert_eq!(posted(&r), 100);

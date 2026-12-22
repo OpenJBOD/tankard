@@ -91,7 +91,8 @@ struct State {
     info_fail500: bool,
     settings_fail500: bool,
     fan_set_fail: Option<u16>,
-    calibrating: bool,
+    calibration: String,
+    calibration_fail500: bool,
     tach_valid: bool,
     fan_valid: bool,
     drop_conn: bool,
@@ -201,7 +202,8 @@ impl Mock {
             info_fail500: false,
             settings_fail500: false,
             fan_set_fail: None,
-            calibrating: false,
+            calibration: "idle".to_owned(),
+            calibration_fail500: false,
             tach_valid: true,
             fan_valid: true,
             drop_conn: false,
@@ -336,8 +338,14 @@ impl Mock {
         self.st().temp_source = source.to_owned();
     }
 
-    pub fn set_calibrating(&self, on: bool) {
-        self.st().calibrating = on;
+    /// `state` of `GET /api/fan/calibrate`; "running" also shows in `/api/fan`.
+    pub fn set_calibration(&self, state: &str) {
+        self.st().calibration = state.to_owned();
+    }
+
+    /// Fail only `GET /api/fan/calibrate`.
+    pub fn set_calibration_fail(&self, on: bool) {
+        self.st().calibration_fail500 = on;
     }
 
     pub fn set_powered(&self, on: bool) {
@@ -528,7 +536,7 @@ fn expired(s: &State) -> bool {
 }
 
 fn control_mode(s: &State) -> &'static str {
-    if s.calibrating {
+    if s.calibration == "running" {
         "calibrating"
     } else if external(s) && expired(s) {
         "external-expired"
@@ -749,10 +757,13 @@ fn route(
             )
         }
         (_, "/api/fan/calibrate") if s.opts.v1_0_0_rc => js(404, json!({"status": "not_found"})),
+        ("GET", "/api/fan/calibrate") if s.calibration_fail500 => {
+            js(500, json!({"status": "error"}))
+        }
         ("GET", "/api/fan/calibrate") => js(
             200,
             json!({
-                "state": "idle", "phase": "none", "progress_percent": 0, "elapsed_ms": 0,
+                "state": s.calibration, "phase": "none", "progress_percent": 0, "elapsed_ms": 0,
                 "abort_reason": null,
                 "result": {
                     "tach_present": true, "monotonic": true, "atx_power_on": true,

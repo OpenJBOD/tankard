@@ -241,22 +241,85 @@ fn refuses_when_settings_are_unreadable() {
 
 #[test]
 fn a_calibrating_board_gets_no_writes() {
-    let r = capable();
-    r.mock.set_calibrating(true);
-    assert_refused(&r);
+    for state in ["pending", "running"] {
+        let r = capable();
+        r.mock.set_calibration(state);
+        assert_refused(&r);
+    }
+    for state in ["done", "aborted", "error"] {
+        let r = capable();
+        r.mock.set_calibration(state);
+        assert_eq!(posted(&r), 42, "{state}");
+    }
 
     // Not even the hand-back after driving.
     let r = capable();
     let cfg = load(&r, Some("drive"));
     let mut d = daemon(&r, &cfg);
     tick(&r, &mut d);
-    r.mock.set_calibrating(true);
+    r.mock.set_calibration("running");
     r.mock.set_env(TIMEOUT, None);
     tick(&r, &mut d);
     assert_eq!(sets(&r), [42]);
-    r.mock.set_calibrating(false);
+    r.mock.set_calibration("done");
     tick(&r, &mut d);
     assert_eq!(sets(&r), [42, 100]);
+}
+
+#[test]
+fn a_failed_fan_read_does_not_hide_a_calibration() {
+    let r = capable();
+    r.mock.set_calibration("running");
+    r.mock.set_fan_fail(true);
+    assert_refused(&r);
+
+    // The controller is unreadable and no sweep runs: the drives still need air.
+    let r = capable();
+    r.mock.set_fan_fail(true);
+    assert_eq!(posted(&r), 42);
+}
+
+#[test]
+fn an_unknown_calibration_state_gets_no_writes() {
+    type Break = fn(&Rig, bool);
+    let breaks: [(&str, Break); 3] = [
+        ("read fails", |r, on| r.mock.set_calibration_fail(on)),
+        ("new state", |r, on| {
+            r.mock.set_calibration(if on { "paused" } else { "idle" })
+        }),
+        ("every read fails", |r, on| r.mock.set_fail500(on)),
+    ];
+    for (name, set) in breaks {
+        let r = capable();
+        let cfg = load(&r, Some("drive"));
+        let mut d = daemon(&r, &cfg);
+        set(&r, true);
+        tick(&r, &mut d);
+        set(&r, false);
+        tick(&r, &mut d);
+        set(&r, true);
+        // Also after driving, when the board's timeout hands the fan back.
+        let t = tick(&r, &mut d);
+        assert_eq!(driving(&t).as_deref(), Some("0"), "{name}: {t}");
+        assert_eq!(r.mock.writes().len(), 1, "{name}");
+        set(&r, false);
+        let t = tick(&r, &mut d);
+        assert_eq!(driving(&t).as_deref(), Some("1"), "{name}: {t}");
+    }
+}
+
+#[test]
+fn an_unknown_calibration_state_does_not_leave_a_duty_that_never_expires() {
+    for timeout in [None, Some(json!(0)), Some(json!(301))] {
+        let r = capable();
+        let cfg = load(&r, Some("drive"));
+        let mut d = daemon(&r, &cfg);
+        tick(&r, &mut d);
+        r.mock.set_env(TIMEOUT, timeout.clone());
+        r.mock.set_calibration_fail(true);
+        tick(&r, &mut d);
+        assert_eq!(sets(&r), [42, 100], "{timeout:?}");
+    }
 }
 
 #[test]

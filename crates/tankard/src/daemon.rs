@@ -46,6 +46,8 @@ pub struct Daemon<'a> {
     writer: Option<FanWriter>,
     /// A target may be on the board and has not been handed back at 100.
     holding: bool,
+    /// `expires` of the last settings read (drive mode).
+    expires: Option<bool>,
     refusal: Option<&'static str>,
     set_failed: bool,
     /// Drives seen since the shelf was last off (drive mode).
@@ -105,6 +107,16 @@ fn drive_refusal(env: Option<&Environment>, tick: Duration) -> Option<&'static s
     None
 }
 
+/// Whether the board drops a posted duty for its own curve within
+/// `MAX_EXTERNAL_TIMEOUT_S`, whatever becomes of this daemon.
+fn expires(env: &Environment) -> bool {
+    let timeout = env.other.get("fan_external_timeout_s");
+    !env.use_external_fan_control
+        || timeout
+            .and_then(Value::as_u64)
+            .is_some_and(|t| (1..=MAX_EXTERNAL_TIMEOUT_S).contains(&t))
+}
+
 /// What the board's own loop would command at `temp`; `None` when unknown.
 fn board_floor(env: Option<&Environment>, temp: Option<f64>) -> Option<f64> {
     let env = env?;
@@ -142,6 +154,7 @@ impl<'a> Daemon<'a> {
             environment: None,
             writer: None,
             holding: false,
+            expires: None,
             refusal: None,
             set_failed: false,
             known_drives: BTreeSet::new(),
@@ -245,8 +258,10 @@ impl<'a> Daemon<'a> {
                 let r = self.client.settings();
                 self.environment = self.note("settings", r).map(|s| s.environment);
             }
+            self.expires = self.environment.as_ref().map(expires).or(self.expires);
+            beat();
         }
-        let (mut board_temp, mut tach_valid, mut calibrating) = (None, None, false);
+        let (mut board_temp, mut tach_valid) = (None, None);
         if status.is_some() {
             let r = self.client.temp();
             // The board answers 0.0 with source "none" when no probe reads.
@@ -255,10 +270,7 @@ impl<'a> Daemon<'a> {
                 .filter(|t| matches!(t.active_source.as_str(), "onboard" | "header" | "rp2040"))
                 .map(|t| t.active_temperature);
             let r = self.client.fan();
-            if let Some(f) = self.note("fan", r) {
-                tach_valid = f.fan.tach_valid;
-                calibrating = f.control.is_some_and(|c| c.mode == "calibrating");
-            }
+            tach_valid = self.note("fan", r).and_then(|f| f.fan.tach_valid);
         }
         let floor = board_floor(self.environment.as_ref(), board_temp);
         let readings: Vec<Reading> = self.drives.iter().map(|(_, r)| *r).collect();
@@ -271,7 +283,7 @@ impl<'a> Daemon<'a> {
                 "shadow",
             )
         };
-        let driving = self.drive(powered, calibrating, &mut target);
+        let driving = self.drive(status.is_some(), powered, &mut target);
         if driving == Some(true) {
             mode = "drive";
         }
@@ -309,12 +321,29 @@ impl<'a> Daemon<'a> {
         }
     }
 
+    /// Whether a calibration owns the fan. `None` when the board does not say.
+    fn calibrating(&mut self) -> Option<bool> {
+        let r = self.client.calibration();
+        match self.note("calibration", r)?.state.as_str() {
+            "pending" | "running" => Some(true),
+            "idle" | "done" | "aborted" | "error" => Some(false),
+            _ => None,
+        }
+    }
+
     /// Post this round's duty. `None` in shadow mode, else whether the board
     /// took the computed target.
-    fn drive(&mut self, powered: Option<bool>, calibrating: bool, target: &mut u8) -> Option<bool> {
+    fn drive(&mut self, board_up: bool, powered: Option<bool>, target: &mut u8) -> Option<bool> {
+        self.writer.as_ref()?;
+        // Right before the post, because a sweep can start at any time.
+        let calibrating = if board_up { self.calibrating() } else { None };
         let writer = self.writer.as_ref()?;
-        let refusal = drive_refusal(self.environment.as_ref(), self.intervals.board)
-            .or(calibrating.then_some("board is calibrating"));
+        let refusal =
+            drive_refusal(self.environment.as_ref(), self.intervals.board).or(match calibrating {
+                Some(true) => Some("board is calibrating"),
+                None => Some("calibration state unknown"),
+                Some(false) => None,
+            });
         if refusal != self.refusal {
             match refusal {
                 Some(r) => log(4, &format!("fan drive refused: {r}")),
@@ -322,13 +351,16 @@ impl<'a> Daemon<'a> {
             }
             self.refusal = refusal;
         }
-        let send = match refusal {
+        let send = match (calibrating, refusal) {
             // A write would disturb the sweep; the board owns the fan meanwhile.
-            _ if calibrating => None,
+            (Some(true), _) => None,
+            // It would also disturb a sweep we cannot see. Silence puts the board back on
+            // its own curve, so write only where that is known not to happen.
+            (None, _) => (self.holding && self.expires == Some(false)).then_some(100),
             // Never leave a lower duty behind on a board that may not expire it.
-            Some(_) => self.holding.then_some(100),
+            (_, Some(_)) => self.holding.then_some(100),
             // Unpowered: stop posting and let the board's timeout take over.
-            None => (powered != Some(false)).then_some(*target),
+            (_, None) => (powered != Some(false)).then_some(*target),
         };
         let Some(percent) = send else {
             return Some(false);

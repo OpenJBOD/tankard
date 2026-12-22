@@ -510,6 +510,10 @@ impl Reader {
     pub fn fan(&self) -> Res<Fan> {
         self.0.fan()
     }
+
+    pub fn calibration(&self) -> Res<Calibration> {
+        self.0.calibration()
+    }
 }
 
 /// The daemon's only write path, used in drive mode: `fan_set` and nothing else.

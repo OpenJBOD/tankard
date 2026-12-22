@@ -6,47 +6,103 @@
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 ![built with GitLab](https://img.shields.io/badge/built_with-GitLab-fc6d26?logo=gitlab)
 
-A host-side companion daemon and CLI for [OpenJBOD](https://github.com/OpenJBOD) boards running the Tank firmware. It reads a board, writes Prometheus textfile metrics, computes a fan target from drive temperatures, and powers the shelf off only when a host-supplied guard passes. One Rust binary, one systemd instance per board.
+A Linux daemon and CLI for [OpenJBOD](https://github.com/OpenJBOD) boards running the [Tank](https://github.com/OpenJBOD/tank) firmware. It reads the board and the shelf's drives, writes Prometheus metrics, works out the fan speed the drives need, and powers the shelf off only when a check you supply passes. One Rust binary, one systemd instance per board.
 
-Status: v0.1 feature set, not yet tagged. v0.1 is shadow mode: it computes and exports the fan target but never writes it, because the board has no host-side watchdog fallback yet, so a dead daemon would leave the fan stuck. [DESIGN.md](DESIGN.md) has the path to actuation.
+```console
+$ tankard --tank shelf-a status
+tank shelf-a: power on fan 40% 1200 rpm uptime 3601s
+$ grep -v '^#' /var/lib/metrics/tankard-shelf-a.prom
+tankard_up{tank="shelf-a"} 1
+openjbod_fan_rpm{tank="shelf-a"} 1200
+tankard_drive_temp_celsius{tank="shelf-a",device="ata-D1"} 36
+tankard_fan_target_percent{tank="shelf-a"} 42
+...
+```
+
+**Status: early, no release yet, build from source.** The daemon is in shadow mode: it exports the fan target but never sets the fan. If it did, a daemon that dies would leave the fan stuck at its last speed on Tank v1.0.0-rc. Tank `main` can take the fan back after a timeout ([#12](https://github.com/OpenJBOD/tank/pull/12)), but that is off by default and in no release yet.
+
+## Requirements
+
+- Linux with systemd, and `smartmontools`.
+- Prometheus node_exporter started with `--collector.textfile.directory`.
+- Rust 1.100 or newer to build.
+- A board with one of these firmwares:
+
+| Tank firmware | Works |
+|---|---|
+| `main`, checked at `5a8ec11` | yes |
+| v1.0.0-rc | yes, without fan mode, board target and tach validity |
+| v0.9.9 and older, MicroPython | no, they have no API tokens |
+
+v1.0.0-rc and `main` both call themselves 1.0.0; the `build` label of `openjbod_info` tells them apart. Both have a bug that can hang the board right after a reboot until power is cut; the fix is proposed in [#20](https://github.com/OpenJBOD/tank/pull/20).
+
+On Unraid, use the [Unraid plugin](https://github.com/pcs3rd/unraid-openjbod-stats) instead.
+
+## Install
+
+1. Build, and create the directories. If node_exporter already has a textfile directory, use that one and a group that can write to it.
+   ```sh
+   git clone https://gitlab.com/dunn.dev/tankard && cd tankard
+   cargo build --release
+   sudo install -m 0755 target/release/tankard /usr/bin/
+   sudo install -m 0644 contrib/systemd/tankard@.service contrib/systemd/tankard.target /etc/systemd/system/
+   sudo groupadd --system --force metrics
+   sudo install -d -m 2775 -g metrics /var/lib/metrics
+   sudo install -d /etc/tankard
+   sudo install -d -m 0700 /etc/credstore
+   ```
+2. For each board, pick a name and edit its config: the board address and key pin, the metrics directory, and the drives in this shelf. The example drive pattern also matches the host's own disks.
+   ```sh
+   name=shelf-a
+   sudo install -m 0644 contrib/tankard.example.toml /etc/tankard/$name.toml
+   sudoedit /etc/tankard/$name.toml
+   ```
+3. Create an API token on the board's `/tokens` page. It is shown once. Paste it here, then press Enter and Ctrl-D.
+   ```sh
+   sudo install -m 0600 /dev/null /etc/credstore/tankard-$name.token
+   sudo tee /etc/credstore/tankard-$name.token >/dev/null
+   ```
+4. Check the config, which also warns about anything missing on this host. Then write the systemd drop-in.
+   ```sh
+   tankard --tank $name check-config
+   sudo install -d /etc/systemd/system/tankard@$name.service.d
+   { tankard --tank $name check-config --dropin; echo SupplementaryGroups=metrics; } |
+     sudo tee /etc/systemd/system/tankard@$name.service.d/host.conf
+   ```
+5. Start it, wait about ten seconds, and look at the result.
+   ```sh
+   sudo systemctl enable --now tankard.target tankard@$name
+   cat /var/lib/metrics/tankard-$name.prom
+   ```
+   `tankard_up` and every `tankard_drive_read_ok` should be 1. If not, `journalctl -u tankard@$name` says why.
+
+## Commands
 
 ```sh
 tankard --tank <name> status | temp | fan | led [on|off] | power [on|off] | check-config [--dropin]
-tankard --tank <name> wait --timeout 120
-tankard --tank <name> fan release     # hand fan control back to the board; idempotent
-tankard --tank <name> run             # the daemon, normally started by systemd
+tankard --tank <name> wait --timeout 120   # until the shelf is powered
+tankard --tank <name> fan release          # hand fan control back to the board
+tankard --tank <name> run                  # the daemon, normally started by systemd
 ```
 
-Exit codes: 0 ok, 1 error, 2 usage, 3 power-off refused, 4 wait timed out. Outside systemd, the CLI reads the token from `$CREDENTIALS_DIRECTORY/token`.
-
-## Quickstart
+All but `check-config` need the token, so run them the way the unit does:
 
 ```sh
-cargo build --release
-sudo install -m 0755 target/release/tankard /usr/bin/   # the unit runs /usr/bin/tankard
-sudo install -m 0644 contrib/systemd/tankard@.service contrib/systemd/tankard.target /etc/systemd/system/
+sudo systemd-run --pipe --wait -p LoadCredential=token:/etc/credstore/tankard-$name.token \
+  /usr/bin/tankard --tank $name status
 ```
 
-Per board, with `<name>` of your choosing:
+`power off` is refused until you set `power.off_guard` to a script of your own that exits 0 only when the shelf may lose power, for example when no pool on it is imported.
 
-1. Write `/etc/tankard/<name>.toml` (start from `contrib/tankard.example.toml`) and the token to `/etc/credstore/tankard-<name>.token`, mode 600, owned by root. The unit hands it to the daemon with `LoadCredential=`. To mint it, log in to the board, open `/tokens` (or `POST /api/tokens` with `{"label": "tankard"}`), and copy the `id.secret` string. It is shown once.
-   ```sh
-   sudo install -m 600 /dev/null /etc/credstore/tankard-<name>.token
-   sudo sh -c 'cat > /etc/credstore/tankard-<name>.token'   # paste the token, then Ctrl-D
-   ```
-2. `tankard --tank <name> check-config`, then install the drop-in `tankard --tank <name> check-config --dropin` prints at `/etc/systemd/system/tankard@<name>.service.d/host.conf`.
-3. The unit runs as a DynamicUser, so the textfile directory must be writable by a group it joins. Make the directory group-writable (`chgrp metrics dir; chmod 2775 dir`) and add `SupplementaryGroups=metrics` to the drop-in.
-4. `systemctl enable --now tankard.target tankard@<name>`. The target is what brings the instances up at boot.
-
-To run a one-shot command outside the daemon, pass the credential the way the unit does:
-`systemd-run --pipe --wait -p LoadCredential=token:/etc/credstore/tankard-<name>.token tankard --tank <name> status`
+Exit codes: 0 ok, 1 error (also a token rejected during `wait`), 2 usage, 3 power-off refused, 4 `wait` timed out.
 
 ## More
 
+- [contrib/alerts.yml](contrib/alerts.yml): Prometheus rules for a board that does not answer, a stopped daemon, a stopped or faulty fan, and an unreadable fan controller or drive.
+- [contrib/alerts-absent.yml](contrib/alerts-absent.yml): a rule for a board that never reported. Copy it once per board and set the name.
+- [contrib/tankard.example.toml](contrib/tankard.example.toml): every config key.
 - [DESIGN.md](DESIGN.md): architecture and decisions.
-- `contrib/`: the systemd template unit and target, and `tankard.example.toml`, an annotated config.
-- `contrib/alerts.yml`: Prometheus rules for a down daemon, a stale textfile, a fan fault and an unreadable drive.
-- `crates/tank-mock`: the Tank API mock the tests run against.
+- [SECURITY.md](SECURITY.md): how to report a vulnerability.
 
 ## License
 

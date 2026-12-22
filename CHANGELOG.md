@@ -1,12 +1,20 @@
 # Changelog
 
 ## Unreleased
+- fix: the systemd unit no longer sets `ProtectClock=`, which kept smartctl from opening any drive.
+- fix: Tank v1.0.0-rc works: `fan` failed there because it sends no `control` or `tach_valid`. `fan` leaves out mode and board target on that firmware.
+- fix: an unreadable fan controller is no longer exported as 0 rpm with no fault. `openjbod_fan_valid` is 0, the other `openjbod_fan_*` series are absent, and `status` prints `fan unreadable`.
+- fix: errors show the HTTP status and the board's own text. The daemon logs a failed board or drive read with its reason, once per change.
+- fix: the daemon exits at startup if it cannot write `metrics.dir`, instead of reporting ready. It reports ready after that check, before the first poll.
+- fix: smartctl runs on its own thread, so a slow or stuck drive no longer stops the polling or trips the systemd watchdog. A stuck drive is skipped, and drive temperatures older than 120 s count as unknown (target 100%).
+- config: `fan.curve` must end at 100%, `fan.max_drop_percent` must be 1 or more, and `smart.timeout_secs` at most 30.
+- `check-config` warns, still with exit 0, about an unset or missing guard, missing smartctl, a missing metrics directory and a drive pattern with no match. The example config no longer sets `power.off_guard`.
 - fix: an unrecognised power state is unknown, not off: the daemon keeps polling smartctl and drives the fan as it does when the status read fails, instead of the unpowered mode.
 - remove the unused `users` read; the firmware's user list is an id-keyed object the client never parsed.
 - fix: read the power state from `state` in `GET /api/power`; the upstream api.md documents a `powered_on` key the firmware never sends.
 - v0.1: typed client, CLI one-shots (`status`, `temp`, `fan`, `power`, `led`, `check-config`, `wait`), guarded `power off`, `fan release`, the daemon (board and smartctl polling, atomic textfile metrics, shadow fan loop, sd_notify), config validation, systemd template, and tank-mock.
 - HTTPS with SPKI pinning: `tls.pin_sha256` (curl `--pinnedpubkey` form) is required for https urls; `tank-mock` can serve TLS.
-- Metrics: `openjbod_fan_tach_valid` gauge from `/api/fan` `tach_valid` (absent when that read fails), so a fan-fault alert can ignore boards with no tach wired.
-- Metrics: `openjbod_info{firmware_version}` gauge from `/api/device_info`, read once and again after a reboot (absent when the read fails).
-- `wait` keeps retrying a failed power read until the deadline.
-- `contrib/alerts.yml`: Prometheus rules for `tankard_up`, a stale textfile, fan fault and drive reads.
+- Metrics: `openjbod_fan_tach_valid` gauge from `/api/fan` `tach_valid` (absent when that read fails or the firmware does not send it), so a fan-fault alert can ignore boards with no tach wired.
+- Metrics: `openjbod_info{firmware_version,build}` gauge from `/api/device_info`, read once and again after a reboot (absent when the read fails).
+- `wait` keeps retrying a failed power read until the deadline, except a rejected token (401), which exits 1 at once.
+- `contrib/alerts.yml`: Prometheus rules for `tankard_up`, a stale textfile, a stopped or faulty fan, an unreadable fan controller and drive reads. The fan alert is silent for a tach that was never wired and for a powered-off shelf, and clears by itself after 7 days. `contrib/alerts-absent.yml` covers a board that never reported. CI tests both with promtool.

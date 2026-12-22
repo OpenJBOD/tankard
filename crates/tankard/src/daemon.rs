@@ -1,10 +1,11 @@
 //! The daemon: poll, textfile metrics, shadow fan loop. Holds a `Reader`, so it cannot write.
 
-use crate::client::Reader;
+use crate::client::{self, DeviceInfo, Reader};
 use crate::config::Config;
 use crate::fan::{self, Controller, Params, interpolate};
 use crate::metrics::{self, FanShadow, Snapshot};
 use crate::smart::{self, Reading};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy)]
@@ -34,11 +35,28 @@ pub struct Daemon<'a> {
     prev_uptime: Option<u64>,
     reboots_seen: u64,
     board_ok: Option<bool>,
-    firmware: Option<String>,
+    firmware: Option<DeviceInfo>,
+    /// Last error logged per board read; a success clears it.
+    failing: BTreeMap<&'static str, String>,
 }
 
 fn log(level: u8, msg: &str) {
     eprintln!("<{level}>tankard: {msg}");
+}
+
+/// True when `what` fails with an error not logged yet. A success clears it.
+fn news(
+    failing: &mut BTreeMap<&'static str, String>,
+    what: &'static str,
+    error: Option<&str>,
+) -> bool {
+    match error {
+        None => {
+            failing.remove(what);
+            false
+        }
+        Some(e) => failing.insert(what, e.to_owned()).as_deref() != Some(e),
+    }
 }
 
 impl<'a> Daemon<'a> {
@@ -69,19 +87,22 @@ impl<'a> Daemon<'a> {
             reboots_seen: 0,
             board_ok: None,
             firmware: None,
+            failing: BTreeMap::new(),
         })
     }
 
+    /// Log a failed board read once, and again only when the error changes.
+    fn note<T>(&mut self, what: &'static str, r: Result<T, client::Error>) -> Option<T> {
+        let e = r.as_ref().err().map(ToString::to_string);
+        if news(&mut self.failing, what, e.as_deref()) {
+            log(4, &format!("board read failed: {}", e.unwrap_or_default()));
+        }
+        r.ok()
+    }
+
     pub fn tick(&mut self, now: Instant, unix: u64, beat: &mut dyn FnMut()) -> std::io::Result<()> {
-        let status = match self.client.status() {
-            Ok(s) => Some(s),
-            Err(e) => {
-                if self.board_ok != Some(false) {
-                    log(4, &format!("board unreachable: {e}"));
-                }
-                None
-            }
-        };
+        let r = self.client.status();
+        let status = self.note("status", r);
         if status.is_some() && self.board_ok != Some(true) {
             log(6, "board reachable");
         }
@@ -95,7 +116,8 @@ impl<'a> Daemon<'a> {
             self.prev_uptime = Some(s.uptime);
         }
         if status.is_some() && self.firmware.is_none() {
-            self.firmware = self.client.device_info().ok().map(|i| i.firmware_version);
+            let r = self.client.device_info();
+            self.firmware = self.note("device_info", r);
         }
         // An unrecognised state is unknown (None), like a failed read: never off.
         let powered = status.as_ref().and_then(|s| match s.power.state.as_str() {
@@ -116,14 +138,13 @@ impl<'a> Daemon<'a> {
         }
         beat();
 
-        let board_temp = status
-            .as_ref()
-            .and_then(|_| self.client.temp().ok())
-            .map(|t| t.active_temperature);
-        let tach_valid = status
-            .as_ref()
-            .and_then(|_| self.client.fan().ok())
-            .map(|f| f.fan.tach_valid);
+        let (mut board_temp, mut tach_valid) = (None, None);
+        if status.is_some() {
+            let r = self.client.temp();
+            board_temp = self.note("temp", r).map(|t| t.active_temperature);
+            let r = self.client.fan();
+            tach_valid = self.note("fan", r).and_then(|f| f.fan.tach_valid);
+        }
         let floor = match (&self.tank_curve, board_temp) {
             (Some(c), Some(t)) => Some(interpolate(c, t)),
             _ => None,
@@ -157,7 +178,7 @@ impl<'a> Daemon<'a> {
             &Snapshot {
                 status: status.as_ref(),
                 tach_valid,
-                firmware: self.firmware.as_deref(),
+                firmware: self.firmware.as_ref(),
                 drives: &self.drives,
                 fan: &fan,
                 reboots_seen: self.reboots_seen,
@@ -218,5 +239,21 @@ pub fn run(name: &str, cfg: &Config, token: &str, intervals: Intervals) -> Resul
         while start.elapsed() < intervals.board {
             std::thread::sleep(Duration::from_millis(250));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_read_is_news_once_per_change() {
+        let mut f = BTreeMap::new();
+        assert!(news(&mut f, "fan", Some("500")));
+        assert!(!news(&mut f, "fan", Some("500")));
+        assert!(news(&mut f, "temp", Some("500")));
+        assert!(news(&mut f, "fan", Some("401")));
+        assert!(!news(&mut f, "fan", None));
+        assert!(news(&mut f, "fan", Some("401")));
     }
 }

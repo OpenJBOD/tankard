@@ -104,7 +104,9 @@ fn firmware_info_is_exported() {
     let t = r.wait_prom(15, |t| t.contains("openjbod_info"));
     kill(d);
     assert!(
-        t.contains("openjbod_info{tank=\"a\",firmware_version=\"1.0.0\"} 1"),
+        t.contains(
+            "openjbod_info{tank=\"a\",firmware_version=\"1.0.0\",build=\"1.0.0 (abc1234)\"} 1"
+        ),
         "{t}"
     );
 }
@@ -270,4 +272,63 @@ fn sd_notify_ready_and_watchdog_from_the_binary() {
         got.push(String::from_utf8_lossy(&buf[..n]).into_owned());
     }
     kill(d);
+}
+
+/// Stop the daemon and return what it logged.
+fn logged(mut d: std::process::Child) -> String {
+    let _ = d.kill();
+    let o = d.wait_with_output().unwrap();
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+#[test]
+fn v1_0_0_rc_has_fan_gauges_without_tach_valid() {
+    let opts = tank_mock::Options {
+        v1_0_0_rc: true,
+        ..Default::default()
+    };
+    let r = Rig::with("a", "tok-a", opts, "");
+    r.drive("ata-D1", Some(&Rig::temp_json(30)));
+    let d = r.spawn_daemon();
+    let t = r.wait_prom(15, |t| t.contains("tankard_fan_target_percent"));
+    let log = logged(d);
+    assert_eq!(series(&t, "openjbod_fan_valid").as_deref(), Some("1"));
+    assert_eq!(series(&t, "openjbod_fan_rpm").as_deref(), Some("1200"));
+    assert!(!t.contains("openjbod_fan_tach_valid"), "{t}");
+    assert!(t.contains("build=\"1.0.0 (9091a1e)\""), "{t}");
+    assert!(!log.contains("read failed"), "{log}");
+}
+
+#[test]
+fn unreadable_fan_controller_exports_only_fan_valid() {
+    let r = Rig::new("a", "tok-a");
+    r.drive("ata-D1", Some(&Rig::temp_json(30)));
+    r.mock.set_fan_valid(false);
+    let d = r.spawn_daemon();
+    let t = r.wait_prom(15, |t| t.contains("tankard_fan_target_percent"));
+    let log = logged(d);
+    assert_eq!(series(&t, "tankard_up").as_deref(), Some("1"));
+    assert_eq!(series(&t, "openjbod_fan_valid").as_deref(), Some("0"));
+    for gone in ["rpm", "percent", "fault", "tach_valid"] {
+        assert!(!t.contains(&format!("openjbod_fan_{gone}{{")), "{t}");
+    }
+    assert!(
+        log.contains("GET /api/fan: HTTP 500: Failed to read fan controller"),
+        "{log}"
+    );
+}
+
+#[test]
+fn daemon_names_a_rejected_token() {
+    let r = Rig::new("a", "tok-a");
+    std::fs::write(r.cred.join("token"), "wrong\n").unwrap();
+    let d = r.spawn_daemon();
+    let t = r.wait_prom(15, up);
+    let log = logged(d);
+    assert_eq!(series(&t, "tankard_up").as_deref(), Some("0"));
+    assert!(
+        log.contains("HTTP 401: token rejected, or firmware older than 1.0"),
+        "{log}"
+    );
+    assert!(!log.contains("unreachable"), "{log}");
 }

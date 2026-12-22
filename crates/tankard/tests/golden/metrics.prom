@@ -7,6 +7,9 @@ tankard_last_poll_timestamp_seconds{tank="shelf-a"} 1700000000
 # HELP openjbod_uptime_seconds Board uptime.
 # TYPE openjbod_uptime_seconds gauge
 openjbod_uptime_seconds{tank="shelf-a"} 90
+# HELP openjbod_fan_valid 1 when the board can read its fan controller; at 0 the other openjbod_fan series are absent.
+# TYPE openjbod_fan_valid gauge
+openjbod_fan_valid{tank="shelf-a"} 1
 # HELP openjbod_fan_rpm Fan speed.
 # TYPE openjbod_fan_rpm gauge
 openjbod_fan_rpm{tank="shelf-a"} 1200
@@ -19,9 +22,9 @@ openjbod_fan_fault{tank="shelf-a"} 0
 # HELP openjbod_powered 1 when the shelf is powered on.
 # TYPE openjbod_powered gauge
 openjbod_powered{tank="shelf-a"} 1
-# HELP openjbod_info Always 1; the firmware version is a label.
+# HELP openjbod_info Always 1; the firmware version and build string are labels.
 # TYPE openjbod_info gauge
-openjbod_info{tank="shelf-a",firmware_version="1.0.0-rc"} 1
+openjbod_info{tank="shelf-a",firmware_version="1.0.0",build="1.0.0 (abc1234)"} 1
 # HELP openjbod_fan_tach_valid 1 when the board reads a valid fan tachometer signal.
 # TYPE openjbod_fan_tach_valid gauge
 openjbod_fan_tach_valid{tank="shelf-a"} 1

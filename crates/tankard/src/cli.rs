@@ -148,11 +148,14 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, String> {
         }
         Cmd::Status => {
             let s = client(&cfg)?.status().map_err(|e| e.to_string())?;
+            let fan = if s.fan.valid {
+                format!("{}% {} rpm", s.fan.speed_percent, s.fan.rpm)
+            } else {
+                "unreadable".into()
+            };
             println!(
-                "tank {name}: power {} fan {}% {} rpm uptime {}s",
+                "tank {name}: power {} fan {fan} uptime {}s",
                 s.power.state,
-                s.fan.speed_percent,
-                s.fan.rpm,
                 s.uptime / 1000
             );
         }
@@ -165,9 +168,12 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, String> {
         }
         Cmd::Fan { action: None } => {
             let f = client(&cfg)?.fan().map_err(|e| e.to_string())?;
+            let control = f.control.map_or(String::new(), |c| {
+                format!(" mode {} board target {}%", c.mode, c.target_percent)
+            });
             println!(
-                "tank {name}: fan {}% {} rpm mode {} board target {}% fault {}",
-                f.pwm.percent, f.fan.rpm, f.control.mode, f.control.target_percent, f.fan.fault
+                "tank {name}: fan {}% {} rpm{control} fault {}",
+                f.pwm.percent, f.fan.rpm, f.fan.fault
             );
         }
         Cmd::Fan {
@@ -231,6 +237,8 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, String> {
                         break;
                     }
                     Ok(_) => {}
+                    // Waiting does not fix a token.
+                    Err(e) if e.status == Some(401) => return Err(e.to_string()),
                     Err(e) => eprintln!("<4>tankard: tank {name}: power read failed: {e}"),
                 }
                 let left = deadline.saturating_duration_since(Instant::now());

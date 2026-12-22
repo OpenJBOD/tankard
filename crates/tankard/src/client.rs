@@ -5,21 +5,47 @@ use crate::config::TlsSection;
 use crate::pin::{Pin, PinConnector};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::io::Read;
 use std::time::Duration;
 use ureq::unversioned::resolver::DefaultResolver;
 use ureq::unversioned::transport::{Connector, TcpConnector};
 
 #[derive(Debug)]
-pub struct Error(pub String);
+pub struct Error {
+    pub text: String,
+    /// HTTP status, when the board answered with an error.
+    pub status: Option<u16>,
+}
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.text)
     }
 }
 impl std::error::Error for Error {}
 
 type Res<T> = Result<T, Error>;
+
+fn err(text: String) -> Error {
+    Error { text, status: None }
+}
+
+/// The board's own words from an error reply, bounded and on one line.
+fn board_text(resp: &mut ureq::http::Response<ureq::Body>) -> String {
+    let mut raw = Vec::new();
+    let _ = resp.body_mut().as_reader().take(512).read_to_end(&mut raw);
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let said = serde_json::from_str::<Value>(&text).ok().and_then(|v| {
+        ["error", "message"]
+            .iter()
+            .find_map(|k| v[*k].as_str().map(str::to_owned))
+    });
+    said.unwrap_or(text)
+        .chars()
+        .take(200)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
 
 const FAST: Duration = Duration::from_secs(10);
 const SLOW: Duration = Duration::from_secs(120);
@@ -55,6 +81,7 @@ pub struct StatusPower {
 #[derive(Debug, Deserialize, PartialEq)]
 pub struct DeviceInfo {
     pub serial: String,
+    /// Build string: the version and the git commit.
     pub version: String,
     pub firmware_version: String,
     pub board_revision: String,
@@ -109,7 +136,8 @@ pub struct Temp {
 pub struct Fan {
     pub pwm: FanPwm,
     pub fan: FanTach,
-    pub control: FanControl,
+    /// Absent on v1.0.0-rc, like `tach_valid`.
+    pub control: Option<FanControl>,
     pub initialized: bool,
 }
 
@@ -121,7 +149,7 @@ pub struct FanPwm {
 #[derive(Debug, Deserialize, PartialEq)]
 pub struct FanTach {
     pub rpm: u32,
-    pub tach_valid: bool,
+    pub tach_valid: Option<bool>,
     pub fault: bool,
 }
 
@@ -211,6 +239,7 @@ fn agent(t: Duration, pin: Option<Pin>) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(t))
         .proxy(None)
+        .http_status_as_error(false)
         .build();
     match pin {
         None => config.into(),
@@ -225,7 +254,7 @@ fn agent(t: Duration, pin: Option<Pin>) -> ureq::Agent {
 impl Client {
     /// https needs a pin and trusts only that key; http needs `insecure_http`.
     pub fn new(base: &str, token: &str, tls: &TlsSection) -> Res<Client> {
-        let pin = tls.check(base).map_err(|e| Error(e.0))?;
+        let pin = tls.check(base).map_err(|e| err(e.0))?;
         Ok(Client {
             base: base.trim_end_matches('/').to_owned(),
             token: token.trim().to_owned(),
@@ -238,11 +267,28 @@ impl Client {
         format!("Bearer {}", self.token)
     }
 
+    fn check(
+        path: &str,
+        r: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Res<ureq::http::Response<ureq::Body>> {
+        let mut resp = r.map_err(|e| err(format!("{path}: {e}")))?;
+        let code = resp.status().as_u16();
+        let why = match code {
+            ..=399 => return Ok(resp),
+            401 => "token rejected, or firmware older than 1.0".to_owned(),
+            _ => board_text(&mut resp),
+        };
+        Err(Error {
+            text: format!("{path}: HTTP {code}: {why}"),
+            status: Some(code),
+        })
+    }
+
     fn done(path: &str, r: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Res<String> {
-        let mut resp = r.map_err(|e| Error(format!("{path}: {e}")))?;
-        resp.body_mut()
+        Self::check(path, r)?
+            .body_mut()
             .read_to_string()
-            .map_err(|e| Error(format!("{path}: {e}")))
+            .map_err(|e| err(format!("{path}: {e}")))
     }
 
     fn get(&self, path: &str) -> Res<String> {
@@ -266,12 +312,12 @@ impl Client {
 
     fn get_json<T: for<'a> Deserialize<'a>>(&self, path: &str) -> Res<T> {
         let body = self.get(path)?;
-        serde_json::from_str(&body).map_err(|e| Error(format!("GET {path}: {e}")))
+        serde_json::from_str(&body).map_err(|e| err(format!("GET {path}: {e}")))
     }
 
     fn post_json<T: for<'a> Deserialize<'a>>(&self, path: &str, body: &Value) -> Res<T> {
         let text = self.post(path, "application/json", body.to_string().as_bytes(), false)?;
-        serde_json::from_str(&text).map_err(|e| Error(format!("POST {path}: {e}")))
+        serde_json::from_str(&text).map_err(|e| err(format!("POST {path}: {e}")))
     }
 
     fn post_form<T: for<'a> Deserialize<'a>>(&self, path: &str, form: &str) -> Res<T> {
@@ -281,7 +327,7 @@ impl Client {
             form.as_bytes(),
             false,
         )?;
-        serde_json::from_str(&text).map_err(|e| Error(format!("POST {path}: {e}")))
+        serde_json::from_str(&text).map_err(|e| err(format!("POST {path}: {e}")))
     }
 
     pub fn status(&self) -> Res<Status> {
@@ -310,15 +356,15 @@ impl Client {
     }
     pub fn settings_backup(&self) -> Res<Vec<u8>> {
         let path = "/api/settings/backup";
-        let mut r = self
+        let r = self
             .fast
             .get(format!("{}{path}", self.base))
             .header("Authorization", self.auth())
-            .call()
-            .map_err(|e| Error(format!("GET {path}: {e}")))?;
-        r.body_mut()
+            .call();
+        Self::check(&format!("GET {path}"), r)?
+            .body_mut()
             .read_to_vec()
-            .map_err(|e| Error(format!("GET {path}: {e}")))
+            .map_err(|e| err(format!("GET {path}: {e}")))
     }
 
     // Writes. Power always uses POST, which the board accepts.
@@ -330,7 +376,7 @@ impl Client {
             "/api/power/off"
         };
         let text = self.post(p, "application/json", b"", false)?;
-        serde_json::from_str(&text).map_err(|e| Error(format!("POST {p}: {e}")))
+        serde_json::from_str(&text).map_err(|e| err(format!("POST {p}: {e}")))
     }
     pub fn set_beacon(&self, on: bool) -> Res<()> {
         self.post(
@@ -422,7 +468,7 @@ impl Client {
         env.use_external_fan_control = false;
         self.post_environment(&env)?;
         if self.settings()?.environment.use_external_fan_control {
-            return Err(Error("fan release did not take effect".into()));
+            return Err(err("fan release did not take effect".into()));
         }
         Ok(true)
     }

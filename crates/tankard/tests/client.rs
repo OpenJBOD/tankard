@@ -23,7 +23,10 @@ fn reads_round_trip() {
     assert!(c.power().unwrap().powered_on);
     assert_eq!(c.temp().unwrap().active_temperature, 31.5);
     let f = c.fan().unwrap();
-    assert_eq!((f.control.mode.as_str(), f.pwm.percent), ("auto", 40));
+    assert_eq!(
+        (f.control.unwrap().mode.as_str(), f.pwm.percent),
+        ("auto", 40)
+    );
     assert_eq!(c.calibration().unwrap().state, "idle");
     assert_eq!(c.tokens().unwrap()[0].id, "ab12cd34");
     assert_eq!(c.settings_backup().unwrap(), b"MOCKSETTINGS");
@@ -72,6 +75,7 @@ fn power_posts_to_on_and_off_with_no_body() {
         "secret",
         Options {
             power_post_only: true,
+            ..Options::default()
         },
     )
     .unwrap();
@@ -343,4 +347,80 @@ fn fan_release_is_idempotent_whole_block_rmw() {
     );
     assert!(!cl.fan_release().unwrap());
     assert_eq!(m.writes().len(), 1);
+}
+
+fn rc() -> Mock {
+    let opts = Options {
+        v1_0_0_rc: true,
+        ..Options::default()
+    };
+    Mock::start_with("secret", opts).unwrap()
+}
+
+#[test]
+fn v1_0_0_rc_reads_parse() {
+    let m = rc();
+    let c = c(&m);
+    let f = c.fan().unwrap();
+    assert_eq!((f.pwm.percent, f.fan.rpm, f.fan.fault), (40, 1200, false));
+    assert_eq!((f.fan.tach_valid, f.control), (None, None));
+    let i = c.device_info().unwrap();
+    assert_eq!(i.firmware_version, "1.0.0");
+    assert_eq!(i.version, "1.0.0 (9091a1e)");
+    assert!(c.status().unwrap().fan.valid);
+    assert!(c.power().unwrap().powered_on);
+    c.temp().unwrap();
+    m.set_external(true);
+    assert!(c.fan_release().unwrap());
+    assert_eq!(m.environment().len(), 5);
+}
+
+#[test]
+fn errors_carry_the_status_and_the_boards_words() {
+    let m = Mock::start("secret").unwrap();
+    let cl = c(&m);
+    // One body per shape the firmware uses: `message`, then `error`.
+    let e = cl.user_action("create", "u", Some("short")).unwrap_err();
+    assert_eq!(e.status, Some(400));
+    assert_eq!(
+        e.to_string(),
+        "POST /api/users: HTTP 400: invalid username or password length"
+    );
+    m.set_fan_valid(false);
+    assert_eq!(
+        cl.fan().unwrap_err().to_string(),
+        "GET /api/fan: HTTP 500: Failed to read fan controller"
+    );
+    m.set_fail500(true);
+    assert_eq!(cl.settings_backup().unwrap_err().status, Some(500));
+
+    let bad = Client::new(&m.url(), "nope", &TlsSection::http()).unwrap();
+    let e = bad.status().unwrap_err();
+    assert_eq!(e.status, Some(401));
+    assert_eq!(
+        e.to_string(),
+        "GET /api/status: HTTP 401: token rejected, or firmware older than 1.0"
+    );
+}
+
+#[test]
+fn a_long_error_body_is_bounded_and_on_one_line() {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let t = std::thread::spawn(move || {
+        let (mut s, _) = l.accept().unwrap();
+        let _ = s.read(&mut [0u8; 1024]);
+        let body = "line\n".repeat(4000);
+        let _ = write!(
+            s,
+            "HTTP/1.1 400 X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    });
+    let c = Client::new(&url, "t", &TlsSection::http()).unwrap();
+    let e = c.status().unwrap_err().to_string();
+    t.join().unwrap();
+    assert!(e.starts_with("GET /api/status: HTTP 400: line line"), "{e}");
+    assert!(e.len() < 250 && !e.contains('\n'), "{e}");
 }

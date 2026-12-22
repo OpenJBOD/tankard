@@ -1,6 +1,6 @@
 //! The textfile output is pinned to a golden file.
 
-use tankard::client::Status;
+use tankard::client::{DeviceInfo, Status};
 use tankard::metrics::{FanShadow, Snapshot, render};
 use tankard::smart::Reading;
 
@@ -12,6 +12,12 @@ fn textfile_matches_golden() {
             "power": {"state": "on"}, "beacon": false}"#,
     )
     .unwrap();
+    let info = DeviceInfo {
+        serial: "S1".into(),
+        version: "1.0.0 (abc1234)".into(),
+        firmware_version: "1.0.0".into(),
+        board_revision: "1".into(),
+    };
     let drives = [
         ("ata-D1".to_owned(), Reading::Celsius(34.0)),
         ("ata-D2".to_owned(), Reading::Standby),
@@ -28,7 +34,7 @@ fn textfile_matches_golden() {
         &Snapshot {
             status: Some(&status),
             tach_valid: Some(true),
-            firmware: Some("1.0.0-rc"),
+            firmware: Some(&info),
             drives: &drives,
             fan: &fan,
             reboots_seen: 1,

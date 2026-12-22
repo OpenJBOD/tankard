@@ -62,6 +62,9 @@ pub enum Admin {
 pub struct Options {
     /// Power endpoints answer 405 to GET, like the planned firmware change.
     pub power_post_only: bool,
+    /// Answer like release v1.0.0-rc: short `/api/fan` and `environment`
+    /// bodies, and no calibration endpoint.
+    pub v1_0_0_rc: bool,
 }
 
 #[derive(Debug)]
@@ -84,6 +87,7 @@ struct State {
     fan_fail500: bool,
     info_fail500: bool,
     tach_valid: bool,
+    fan_valid: bool,
     drop_conn: bool,
     silent: bool,
 }
@@ -113,6 +117,15 @@ pub fn default_environment() -> Map<String, Value> {
     });
     v.as_object().cloned().unwrap_or_default()
 }
+
+/// The `environment` keys v1.0.0-rc has.
+const RC_ENVIRONMENT: [&str; 5] = [
+    "use_external_fan_control",
+    "fan_update_interval_ms",
+    "fan_hysteresis_percent",
+    "primary_temp_source",
+    "fan_curve",
+];
 
 pub struct Mock {
     addr: SocketAddr,
@@ -147,6 +160,10 @@ impl Mock {
     ) -> std::io::Result<Mock> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let addr = listener.local_addr()?;
+        let mut environment = default_environment();
+        if opts.v1_0_0_rc {
+            environment.retain(|k, _| RC_ENVIRONMENT.contains(&k.as_str()));
+        }
         let state = Arc::new(Mutex::new(State {
             token: token.to_owned(),
             opts,
@@ -157,7 +174,7 @@ impl Mock {
             board_temp: 31.5,
             boot: Instant::now(),
             uptime_base_ms: 3_600_000,
-            environment: default_environment(),
+            environment,
             other_settings: json!({
                 "network": {"hostname": "tank-mock", "ip_method": "dhcp", "ipv6_mode": "slaac"},
                 "power": {"ignore_power_switch": false, "on_boot": false, "on_boot_delay": 0,
@@ -175,6 +192,7 @@ impl Mock {
             fan_fail500: false,
             info_fail500: false,
             tach_valid: true,
+            fan_valid: true,
             drop_conn: false,
             silent: false,
         }));
@@ -311,6 +329,11 @@ impl Mock {
 
     pub fn set_tach_valid(&self, on: bool) {
         self.st().tach_valid = on;
+    }
+    /// Off: the board cannot read its fan controller, so `/api/status` says
+    /// `valid: false` with zeros and `/api/fan` answers 500.
+    pub fn set_fan_valid(&self, on: bool) {
+        self.st().fan_valid = on;
     }
     pub fn set_fail500(&self, on: bool) {
         self.st().fail500 = on;
@@ -544,8 +567,9 @@ fn route(
                     "ds18b20": {"temperature": t, "valid": true},
                     "ds18b20_ext": {"temperature": 0.0, "valid": false, "present": false},
                     "rp2040": {"temperature": 36.3, "valid": true}},
-                "fan": {"valid": true, "rpm": 1200, "speed_percent": duty, "fault": false},
-                "device": {"serial": "MOCK0000", "version": "1.0.0+abc1234", "board_revision": "mock", "hostname": "tank-mock"},
+                "fan": {"valid": s.fan_valid, "rpm": if s.fan_valid { 1200 } else { 0 },
+                    "speed_percent": if s.fan_valid { duty } else { 0 }, "fault": false},
+                "device": {"serial": "MOCK0000", "version": build(s), "board_revision": "mock", "hostname": "tank-mock"},
                 "network": {"mac_address": "00:00:00:00:00:00", "ip_address": "192.168.1.100",
                     "subnet_mask": "255.255.255.0", "gateway": "192.168.1.1",
                     "ip_method": "DHCP", "ipv6_mode": "SLAAC", "ipv6_addresses": []},
@@ -558,7 +582,7 @@ fn route(
         ("GET", "/api/device_info") => js(
             200,
             json!({
-                "serial": "MOCK0000", "version": "1.0.0+abc1234", "firmware_version": "1.0.0",
+                "serial": "MOCK0000", "version": build(s), "firmware_version": "1.0.0",
                 "bootloader_version": 1, "board_revision": "mock",
                 "ip_address": "192.168.1.100", "subnet_mask": "255.255.255.0",
                 "gateway": "192.168.1.1", "mac_address": "00:00:00:00:00:00"
@@ -601,6 +625,19 @@ fn route(
             }),
         ),
         ("GET", "/api/fan") if s.fan_fail500 => js(500, json!({"status": "error"})),
+        ("GET", "/api/fan") if !s.fan_valid => js(
+            500,
+            json!({"status": "fan_error", "error": "Failed to read fan controller"}),
+        ),
+        ("GET", "/api/fan") if s.opts.v1_0_0_rc => js(
+            200,
+            json!({
+                "status": "fan_reading",
+                "pwm": {"duty": u32::from(duty) * 255 / 100, "percent": duty},
+                "fan": {"rpm": if s.tach_valid { 1200 } else { 0 }, "fault": !s.tach_valid},
+                "initialized": true
+            }),
+        ),
         ("GET", "/api/fan") => js(
             200,
             json!({
@@ -637,6 +674,7 @@ fn route(
                     "note": "automatic control may override this value"}),
             )
         }
+        (_, "/api/fan/calibrate") if s.opts.v1_0_0_rc => js(404, json!({"status": "not_found"})),
         ("GET", "/api/fan/calibrate") => js(
             200,
             json!({
@@ -808,6 +846,15 @@ fn route(
             )
         }
         _ => js(404, json!({"status": "not_found"})),
+    }
+}
+
+/// Both builds call themselves 1.0.0; only the commit tells them apart.
+fn build(s: &State) -> &'static str {
+    if s.opts.v1_0_0_rc {
+        "1.0.0 (9091a1e)"
+    } else {
+        "1.0.0 (abc1234)"
     }
 }
 

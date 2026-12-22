@@ -2,7 +2,7 @@
 //! on every series. Writes are atomic: a temp file in the same directory,
 //! synced, then renamed over the target.
 
-use crate::client::Status;
+use crate::client::{DeviceInfo, Status};
 use crate::smart::Reading;
 use std::io::{self, Write};
 use std::path::Path;
@@ -19,10 +19,10 @@ pub struct FanShadow {
 
 pub struct Snapshot<'a> {
     pub status: Option<&'a Status>,
-    /// From `/api/fan`; `None` when that read failed.
+    /// From `/api/fan`; `None` when that read failed or the firmware does not send it.
     pub tach_valid: Option<bool>,
     /// From `/api/device_info`; `None` when that read failed.
-    pub firmware: Option<&'a str>,
+    pub firmware: Option<&'a DeviceInfo>,
     pub drives: &'a [(String, Reading)],
     pub fan: &'a FanShadow,
     /// Uptime regressions seen since tankard started.
@@ -82,13 +82,20 @@ pub fn render(tank: &str, now: u64, snap: &Snapshot) -> String {
     );
     if let Some(s) = snap.status {
         o.gauge("openjbod_uptime_seconds", "Board uptime.", s.uptime / 1000);
-        o.gauge("openjbod_fan_rpm", "Fan speed.", s.fan.rpm);
-        o.gauge("openjbod_fan_percent", "Fan duty.", s.fan.speed_percent);
         o.gauge(
-            "openjbod_fan_fault",
-            "1 when the fan reports a fault.",
-            u8::from(s.fan.fault),
+            "openjbod_fan_valid",
+            "1 when the board can read its fan controller; at 0 the other openjbod_fan series are absent.",
+            u8::from(s.fan.valid),
         );
+        if s.fan.valid {
+            o.gauge("openjbod_fan_rpm", "Fan speed.", s.fan.rpm);
+            o.gauge("openjbod_fan_percent", "Fan duty.", s.fan.speed_percent);
+            o.gauge(
+                "openjbod_fan_fault",
+                "1 when the fan reports a fault.",
+                u8::from(s.fan.fault),
+            );
+        }
         o.gauge(
             "openjbod_powered",
             "1 when the shelf is powered on.",
@@ -99,11 +106,20 @@ pub fn render(tank: &str, now: u64, snap: &Snapshot) -> String {
         o.family(
             "openjbod_info",
             "gauge",
-            "Always 1; the firmware version is a label.",
-            &[(format!(",firmware_version=\"{}\"", esc(v)), "1".into())],
+            "Always 1; the firmware version and build string are labels.",
+            &[(
+                format!(
+                    ",firmware_version=\"{}\",build=\"{}\"",
+                    esc(&v.firmware_version),
+                    esc(&v.version)
+                ),
+                "1".into(),
+            )],
         );
     }
-    if let Some(v) = snap.tach_valid {
+    if let Some(v) = snap.tach_valid
+        && snap.status.is_none_or(|s| s.fan.valid)
+    {
         o.gauge(
             "openjbod_fan_tach_valid",
             "1 when the board reads a valid fan tachometer signal.",
@@ -225,13 +241,14 @@ mod tests {
 
     #[test]
     fn tach_valid_gauge_follows_fan_endpoint() {
-        let body = |tach: Option<bool>| {
-            let status: crate::client::Status = serde_json::from_str(
+        let body = |fan_valid: bool, tach: Option<bool>| {
+            let mut status: crate::client::Status = serde_json::from_str(
                 r#"{"uptime": 1, "temperature": {"valid": true, "active_source": "onboard"},
                     "fan": {"valid": true, "rpm": 0, "speed_percent": 40, "fault": true},
                     "power": {"state": "on"}, "beacon": false}"#,
             )
             .unwrap();
+            status.fan.valid = fan_valid;
             render(
                 "shelf-a",
                 1,
@@ -245,28 +262,35 @@ mod tests {
                 },
             )
         };
-        assert!(body(Some(false)).contains("openjbod_fan_tach_valid{tank=\"shelf-a\"} 0\n"));
-        assert!(body(Some(true)).contains("openjbod_fan_tach_valid{tank=\"shelf-a\"} 1\n"));
-        assert!(!body(None).contains("openjbod_fan_tach_valid"));
+        assert!(body(true, Some(false)).contains("openjbod_fan_tach_valid{tank=\"shelf-a\"} 0\n"));
+        assert!(body(true, Some(true)).contains("openjbod_fan_tach_valid{tank=\"shelf-a\"} 1\n"));
+        assert!(!body(true, None).contains("openjbod_fan_tach_valid"));
+        assert!(!body(false, Some(true)).contains("openjbod_fan_tach_valid"));
     }
 
     #[test]
     fn labels_are_escaped() {
         let drives = [("a\"b".to_owned(), Reading::Celsius(30.0))];
+        let info = DeviceInfo {
+            serial: "s".into(),
+            version: "b\"c".into(),
+            firmware_version: "a\"b".into(),
+            board_revision: "r".into(),
+        };
         let out = render(
             "t",
             1,
             &Snapshot {
                 status: None,
                 tach_valid: None,
-                firmware: Some("a\"b"),
+                firmware: Some(&info),
                 drives: &drives,
                 fan: &DUMMY,
                 reboots_seen: 0,
             },
         );
         assert!(out.contains("device=\"a\\\"b\""));
-        assert!(out.contains("firmware_version=\"a\\\"b\""));
+        assert!(out.contains("firmware_version=\"a\\\"b\",build=\"b\\\"c\""));
     }
 
     #[test]

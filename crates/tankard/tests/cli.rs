@@ -190,3 +190,44 @@ fn wait_sees_power_arrive() {
     r.mock.set_powered(true);
     assert_eq!(child.wait().unwrap().code(), Some(0));
 }
+
+#[test]
+fn fan_and_status_on_v1_0_0_rc() {
+    let opts = Options {
+        v1_0_0_rc: true,
+        ..Options::default()
+    };
+    let r = Rig::with("a", "tok-a", opts, "");
+    let (code, out, err) = r.run(&["fan"]);
+    assert_eq!(
+        (code, out.as_str()),
+        (0, "tank a: fan 40% 1200 rpm fault false\n"),
+        "{err}"
+    );
+    assert!(r.run(&["status"]).1.contains("fan 40% 1200 rpm uptime"));
+}
+
+#[test]
+fn an_unreadable_fan_is_not_zero_rpm() {
+    let r = Rig::new("a", "tok-a");
+    r.mock.set_fan_valid(false);
+    let (code, out, _) = r.run(&["status"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("fan unreadable uptime"), "{out}");
+    let (code, _, err) = r.run(&["fan"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("Failed to read fan controller"), "{err}");
+}
+
+#[test]
+fn wait_stops_on_a_rejected_token() {
+    let r = Rig::new("a", "tok-a");
+    std::fs::write(r.cred.join("token"), "wrong\n").unwrap();
+    let (code, _, err) = r.run(&["wait", "--timeout", "20"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(
+        err.contains("token rejected, or firmware older than 1.0"),
+        "{err}"
+    );
+    assert_eq!(r.mock.log().len(), 1, "no retry");
+}

@@ -63,6 +63,57 @@ fn pin_sha256_on_an_http_url_is_refused() {
     assert!(err.contains("pin_sha256"), "{err}");
 }
 
+/// `check-config` output after replacing `from` with `to` in a config with one drive.
+fn check_config(from: &str, to: &str) -> String {
+    let r = Rig::new("a", "tok-a");
+    r.drive("ata-A", None);
+    let text = std::fs::read_to_string(&r.cfg).unwrap();
+    assert!(text.contains(from), "{from}");
+    std::fs::write(&r.cfg, text.replace(from, to)).unwrap();
+    let (code, out, err) = r.run(&["check-config"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("config ok"), "{out}");
+    err
+}
+
+#[test]
+fn check_config_is_quiet_when_nothing_is_missing() {
+    assert_eq!(check_config("[tank]", "[tank]"), "");
+}
+
+#[test]
+fn check_config_warns_about_an_unset_guard() {
+    let e = check_config("off_guard", "# off_guard");
+    assert!(e.contains("power.off_guard is not set"), "{e}");
+}
+
+#[test]
+fn check_config_warns_about_a_missing_guard() {
+    let e = check_config("/bin/sh", "/nonexistent/guard");
+    assert!(e.contains("power.off_guard /nonexistent/guard"), "{e}");
+}
+
+#[test]
+fn check_config_warns_about_a_missing_smartctl() {
+    let e = check_config("/smartctl\"", "/no-smartctl\"");
+    assert!(e.contains("smart.smartctl "), "{e}");
+}
+
+#[test]
+fn check_config_warns_about_a_missing_metrics_dir() {
+    let e = check_config("/prom\"", "/no-prom\"");
+    assert!(e.contains("metrics.dir "), "{e}");
+}
+
+#[test]
+fn check_config_warns_about_an_unmatched_glob() {
+    let e = check_config("/ata-*", "/nvme-*");
+    assert!(
+        e.contains("smart.devices ") && e.contains("matches no drive"),
+        "{e}"
+    );
+}
+
 #[test]
 fn wait_rejects_the_removed_powered_flag() {
     let r = Rig::new("a", "tok-a");

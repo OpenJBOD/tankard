@@ -40,7 +40,7 @@ pub enum Cmd {
     Power { state: Option<PowerState> },
     /// Show or set the locator beacon.
     Led { state: Option<OnOff> },
-    /// Validate the config. --dropin prints the systemd drop-in for this instance.
+    /// Validate the config and warn about what is missing on this host. --dropin prints the systemd drop-in for this instance.
     CheckConfig {
         #[arg(long)]
         dropin: bool,
@@ -139,6 +139,9 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, String> {
             if *dropin {
                 print!("{}", cfg.dropin());
             } else {
+                for w in cfg.warnings() {
+                    eprintln!("<4>tankard: tank {name}: {w}");
+                }
                 println!("tank {name}: config ok ({})", path.display());
             }
         }

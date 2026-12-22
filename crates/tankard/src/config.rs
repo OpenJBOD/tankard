@@ -185,6 +185,14 @@ impl Config {
             ));
         }
         self.fan_curve().map_err(ConfigError)?;
+        if self.fan.curve.last().is_some_and(|p| p[1] < 100.0) {
+            return Err(ConfigError("fan.curve must end at 100 percent".into()));
+        }
+        if self.fan.max_drop_percent == 0 {
+            return Err(ConfigError(
+                "fan.max_drop_percent must be 1 or more, or the fan never slows down".into(),
+            ));
+        }
         if self.fan.min_percent > 100
             || !self.fan.hysteresis_c.is_finite()
             || self.fan.hysteresis_c < 0.0
@@ -193,10 +201,11 @@ impl Config {
                 "fan.min_percent or fan.hysteresis_c out of range".into(),
             ));
         }
-        if self.smart.devices.is_empty() || self.smart.timeout_secs == 0 {
-            return Err(ConfigError(
-                "smart.devices must be non-empty and smart.timeout_secs above 0".into(),
-            ));
+        if self.smart.devices.is_empty() {
+            return Err(ConfigError("smart.devices must be non-empty".into()));
+        }
+        if !(1..=30).contains(&self.smart.timeout_secs) {
+            return Err(ConfigError("smart.timeout_secs must be 1 to 30".into()));
         }
         if !self.smart.smartctl.starts_with('/') {
             return Err(ConfigError(
@@ -204,6 +213,36 @@ impl Config {
             ));
         }
         self.board_ip().map(|_| ())
+    }
+
+    /// Things that load but will not work on this host as it is now.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut w = Vec::new();
+        match self.power.off_guard.as_deref() {
+            None => w.push("power.off_guard is not set, so `power off` is always refused".into()),
+            Some([guard, ..]) if !Path::new(guard).is_file() => w.push(format!(
+                "power.off_guard {guard} is not a file, so `power off` is refused"
+            )),
+            Some(_) => {}
+        }
+        if !Path::new(&self.smart.smartctl).is_file() {
+            w.push(format!(
+                "smart.smartctl {} is not a file",
+                self.smart.smartctl
+            ));
+        }
+        if !self.metrics.dir.is_dir() {
+            w.push(format!(
+                "metrics.dir {} is not a directory",
+                self.metrics.dir.display()
+            ));
+        }
+        for d in &self.smart.devices {
+            if crate::smart::expand(d).is_empty() {
+                w.push(format!("smart.devices {d} matches no drive"));
+            }
+        }
+        w
     }
 
     pub fn fan_curve(&self) -> Result<crate::fan::Curve, String> {
@@ -421,13 +460,36 @@ max_drop_percent = 5
     }
 
     #[test]
+    fn curve_must_end_at_full_speed() {
+        let e = err(&GOOD.replace("[50.0, 100.0]", "[50.0, 99.0]"));
+        assert!(e.contains("fan.curve must end at 100"), "{e}");
+    }
+
+    #[test]
+    fn max_drop_must_let_the_fan_slow_down() {
+        let with = |n: u8| GOOD.replace("max_drop_percent = 5", &format!("max_drop_percent = {n}"));
+        assert!(err(&with(0)).contains("fan.max_drop_percent"));
+        assert!(Config::parse(&with(1)).is_ok());
+    }
+
+    #[test]
+    fn smart_timeout_is_1_to_30() {
+        let with = |n: u64| GOOD.replace("\ntimeout_secs = 15", &format!("\ntimeout_secs = {n}"));
+        for bad in [0, 31] {
+            assert!(err(&with(bad)).contains("smart.timeout_secs"), "{bad}");
+        }
+        assert!(Config::parse(&with(30)).is_ok());
+    }
+
+    #[test]
     fn example_config_parses() {
         let text = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../contrib/tankard.example.toml"
         ))
         .unwrap();
-        Config::parse(&text).unwrap();
+        let c = Config::parse(&text).unwrap();
+        assert!(c.power.off_guard.is_none(), "names a script we do not ship");
     }
 
     #[test]

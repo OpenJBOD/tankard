@@ -91,6 +91,41 @@ tests:
             exp_annotations:
               summary: the board cannot read its fan controller on shelf-a
 
+  - name: a drive mode that does not drive alerts while the shelf is on
+    interval: 1m
+    input_series:
+      - series: openjbod_powered{tank="shelf-a"}
+        values: 1x20 0x10
+      - series: tankard_fan_driving{tank="shelf-a"}
+        values: 1x9 0x21
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: FanNotDriving
+      - eval_time: 16m
+        alertname: FanNotDriving
+        exp_alerts:
+          - exp_labels: {severity: warning, tank: shelf-a}
+            exp_annotations:
+              summary: fan drive mode is configured but not driving on shelf-a
+      - eval_time: 25m
+        alertname: FanNotDriving
+
+  - name: a duty held without a timeout alerts
+    interval: 1m
+    input_series:
+      - series: tankard_fan_held_without_timeout{tank="shelf-a"}
+        values: 0x9 1x10
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: FanHeldWithoutTimeout
+      - eval_time: 13m
+        alertname: FanHeldWithoutTimeout
+        exp_alerts:
+          - exp_labels: {severity: critical, tank: shelf-a}
+            exp_annotations:
+              summary: the fan on shelf-a can stay at an old duty
+              description: "External fan control is on with no timeout of 300 s or less, and tankard does not set the fan. Set fan_external_timeout_s to 30 to 300, or run tankard fan release."
+
   - name: a failed scrape alerts, for this job only
     interval: 1m
     input_series:

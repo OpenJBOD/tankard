@@ -39,6 +39,7 @@ fn metrics_match_golden() {
             fan: &fan,
             reboots_seen: 1,
             driving: Some(true),
+            held_without_timeout: Some(false),
         },
     );
     let path = format!("{}/tests/golden/metrics.prom", env!("CARGO_MANIFEST_DIR"));

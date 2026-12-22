@@ -1,7 +1,7 @@
 # Changelog
 
 ## Unreleased
-- `fan.mode = "drive"` (default `shadow`): posts the fan target each tick while the board advertises `fan_external_timeout_s`, has external control on, a stored calibration and no calibration running; `tankard_fan_driving` shows whether it took.
+- `fan.mode = "drive"` (default `shadow`): posts the fan target each tick while the board advertises `fan_external_timeout_s`, has external control on, a stored calibration and no calibration running; `tankard_fan_driving` shows whether it took. `tankard_fan_held_without_timeout` is 1 when external control is on and the board will not end it by itself. `contrib/alerts.yml` has a rule for each.
 - fix: the board's minimum drive and calibrated minimum spin are part of the floor; in drive mode a missing one gives 100%.
 
 ## 0.1.0-rc.2 - 2026-12-25

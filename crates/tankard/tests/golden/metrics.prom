@@ -54,6 +54,9 @@ tankard_fan_mode{tank="shelf-a",mode="drive"} 1
 # HELP tankard_fan_driving 1 when the board took this round's computed target; only with fan.mode = drive.
 # TYPE tankard_fan_driving gauge
 tankard_fan_driving{tank="shelf-a"} 1
+# HELP tankard_fan_held_without_timeout 1 when external control is on with no timeout of 300 s or less, so the fan can stay at an old duty; only with fan.mode = drive.
+# TYPE tankard_fan_held_without_timeout gauge
+tankard_fan_held_without_timeout{tank="shelf-a"} 0
 # HELP tankard_board_reboots_seen_total Board reboots seen (uptime went backwards) since tankard started.
 # TYPE tankard_board_reboots_seen_total counter
 tankard_board_reboots_seen_total{tank="shelf-a"} 1

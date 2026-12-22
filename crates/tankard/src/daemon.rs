@@ -268,6 +268,14 @@ impl<'a> Daemon<'a> {
                 self.environment = self.note("settings", r).map(|s| s.environment);
             }
             self.expires = self.environment.as_ref().map(expires).or(self.expires);
+            // Only said, not written: another host may own the fan.
+            let stuck = (self.expires == Some(false)).then_some("no timeout");
+            if news(&mut self.failing, "external control", stuck) {
+                log(
+                    3,
+                    "external fan control is on with no timeout of 300 s or less, so the fan can stay at an old duty: set fan_external_timeout_s to 30 to 300, or run fan release",
+                );
+            }
             beat();
         }
         let (mut board_temp, mut tach_valid) = (None, None);
@@ -323,6 +331,7 @@ impl<'a> Daemon<'a> {
                 fan: &fan,
                 reboots_seen: self.reboots_seen,
                 driving,
+                held_without_timeout: self.expires.map(|e| !e),
             },
         );
         self.page.set(&body);

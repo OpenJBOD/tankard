@@ -140,7 +140,7 @@ Exit codes: 0 ok, 1 error (also a token rejected during `wait`), 2 usage, 3 powe
 
 ## More
 
-- [contrib/alerts.yml](contrib/alerts.yml): Prometheus rules for a board that does not answer, a stopped daemon or failed scrape, a stopped or faulty fan, an unreadable fan controller or drive, and a drive mode that is not driving.
+- [contrib/alerts.yml](contrib/alerts.yml): Prometheus rules for a board that does not answer, a stopped daemon or failed scrape, a stopped or faulty fan, an unreadable fan controller or drive, a drive mode that is not driving, and a fan that can stay at an old duty.
 - [contrib/alerts-absent.yml](contrib/alerts-absent.yml): a rule for a board that never reported. Copy it once per board and set the name.
 - [contrib/tankard.example.toml](contrib/tankard.example.toml): every config key.
 - [DESIGN.md](DESIGN.md): architecture and decisions.

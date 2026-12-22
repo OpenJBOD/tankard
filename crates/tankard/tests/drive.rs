@@ -2,7 +2,7 @@
 #![cfg(unix)]
 
 mod common;
-use common::{Rig, kill, series};
+use common::{Rig, kill, logged, series};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tank_mock::Admin;
@@ -84,6 +84,10 @@ fn sets(r: &Rig) -> Vec<u8> {
 
 fn driving(t: &str) -> Option<String> {
     series(t, "tankard_fan_driving")
+}
+
+fn held(t: &str) -> Option<String> {
+    series(t, "tankard_fan_held_without_timeout")
 }
 
 fn mode(t: &str, m: &str) -> bool {
@@ -491,6 +495,63 @@ fn losing_the_capability_leaves_the_fan_at_full() {
         assert_eq!(driving(&t).as_deref(), Some("1"), "{name}: {t}");
         assert_eq!(sets(&r).len(), 3, "{name}");
     }
+}
+
+#[test]
+fn a_restart_onto_a_held_duty_is_reported_and_not_written() {
+    // What a daemon leaves behind when the timeout goes away while it is down.
+    let r = capable();
+    set_mode(&r, "drive");
+    FanWriter::new(&r.mock.url(), "tok-a", &TlsSection::http())
+        .unwrap()
+        .fan_set(25)
+        .unwrap();
+    r.mock.set_env(TIMEOUT, Some(json!(0)));
+    let d = r.spawn_daemon();
+    let t = r.wait_prom(15, |t| t.contains("tankard_fan_target_percent"));
+    let log = logged(d);
+    assert_eq!(held(&t).as_deref(), Some("1"), "{t}");
+    assert_eq!(driving(&t).as_deref(), Some("0"), "{t}");
+    let errors: Vec<_> = log.lines().filter(|l| l.starts_with("<3>")).collect();
+    assert_eq!(errors.len(), 1, "{log}");
+    assert!(
+        errors[0].contains("the fan can stay at an old duty"),
+        "{log}"
+    );
+    assert_eq!(sets(&r), [25], "nothing but the write before the start");
+}
+
+#[test]
+fn a_duty_held_without_a_timeout_shows_in_the_metrics() {
+    for (timeout, external, want) in [
+        (Some(json!(30)), true, "0"),
+        (Some(json!(300)), true, "0"),
+        (Some(json!(301)), true, "1"),
+        (Some(json!(0)), true, "1"),
+        (None, true, "1"),
+        (None, false, "0"),
+    ] {
+        let r = capable();
+        r.mock.set_env(TIMEOUT, timeout.clone());
+        r.mock.set_external(external);
+        let cfg = load(&r, Some("drive"));
+        let mut d = daemon(&r, &cfg);
+        assert_eq!(
+            held(&tick(&r, &mut d)).as_deref(),
+            Some(want),
+            "{timeout:?}"
+        );
+        // A failed settings read keeps the last answer, so the alert does not flap.
+        r.mock.set_settings_fail(true);
+        assert_eq!(
+            held(&tick(&r, &mut d)).as_deref(),
+            Some(want),
+            "{timeout:?}"
+        );
+    }
+    let r = capable();
+    let cfg = load(&r, None);
+    assert_eq!(held(&tick(&r, &mut daemon(&r, &cfg))), None, "shadow mode");
 }
 
 #[test]

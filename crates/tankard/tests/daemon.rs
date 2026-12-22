@@ -2,7 +2,7 @@
 #![cfg(unix)]
 
 mod common;
-use common::{Rig, kill, series};
+use common::{Rig, kill, logged, series};
 use std::os::unix::net::UnixDatagram;
 use std::time::{Duration, Instant};
 use tankard::{
@@ -431,13 +431,6 @@ fn a_round_from_before_a_power_off_is_dropped() {
         series(&t, "tankard_fan_target_percent").as_deref(),
         Some("100")
     );
-}
-
-/// Stop the daemon and return what it logged.
-fn logged(mut d: std::process::Child) -> String {
-    let _ = d.kill();
-    let o = d.wait_with_output().unwrap();
-    String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
 #[test]

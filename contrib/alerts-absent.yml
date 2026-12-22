@@ -1,0 +1,12 @@
+# TankardDown and TankardStale need a series to look at, so they stay silent if
+# the first install never writes a file. Copy this rule once per board and set
+# its name in both places.
+groups:
+  - name: tankard-absent
+    rules:
+      - alert: TankardAbsent
+        expr: absent(tankard_up{tank="shelf-a"})
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "no tankard metrics for shelf-a"

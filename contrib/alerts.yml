@@ -12,12 +12,30 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "tankard for {{ $labels.tank }} stopped writing its textfile"
+      # The board reports a stopped fan as a fault with no tach signal, the same
+      # as a fan with no tach wired. Only a fan whose tach was seen in the last
+      # 7 days counts as stopped. Firmware without tach_valid alerts on any fault.
+      # With the shelf powered off a stopped fan is expected.
       - alert: FanFault
-        expr: openjbod_fan_fault == 1 and openjbod_fan_tach_valid == 1
+        expr: |
+          openjbod_fan_fault == 1
+          and openjbod_powered == 1
+          and (
+            max_over_time(openjbod_fan_tach_valid[7d]) == 1
+            or
+            openjbod_fan_fault unless present_over_time(openjbod_fan_tach_valid[7d])
+          )
         for: 2m
         labels: {severity: critical}
         annotations:
           summary: "fan fault on {{ $labels.tank }}"
+          description: "The fan is driven but stopped, or its driver reports a failure. If the tach signal does not return, this alert clears by itself 7 days after it was last seen, even if the fan is still stopped."
+      - alert: FanUnreadable
+        expr: openjbod_fan_valid == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "the board cannot read its fan controller on {{ $labels.tank }}"
       - alert: DriveReadFailing
         expr: tankard_drive_read_ok == 0
         for: 10m

@@ -24,6 +24,10 @@ spec-vendor tank_dir ref:
 spec-lint:
     redocly lint {{spec}}
 
+# Test the example alert rules.
+alerts-test:
+    promtool test rules contrib/alerts.test.yml
+
 # Run the contract tester against tank-mock on a free loopback port.
 contract:
     #!/usr/bin/env bash

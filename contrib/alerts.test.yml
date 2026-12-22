@@ -1,0 +1,114 @@
+# Run with: just alerts-test
+rule_files:
+  - alerts.yml
+  - alerts-absent.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: a stopped fan alerts, then clears when the 7 day window ends
+    # 5m keeps the 7 day range under promtool's sample limit.
+    interval: 5m
+    input_series:
+      - series: openjbod_powered{tank="shelf-a"}
+        values: 1x2040
+      - series: openjbod_fan_fault{tank="shelf-a"}
+        values: 0x1 1x2038
+      - series: openjbod_fan_tach_valid{tank="shelf-a"}
+        values: 1x1 0x2038
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: FanFault
+      - eval_time: 12m
+        alertname: FanFault
+        exp_alerts: &fan_fault
+          - exp_labels: {severity: critical, tank: shelf-a}
+            exp_annotations:
+              summary: fan fault on shelf-a
+              description: "The fan is driven but stopped, or its driver reports a failure. If the tach signal does not return, this alert clears by itself 7 days after it was last seen, even if the fan is still stopped."
+      - eval_time: 7d
+        alertname: FanFault
+        exp_alerts: *fan_fault
+      - eval_time: 7d15m
+        alertname: FanFault
+
+  - name: an unwired tach stays silent, also while tach_valid cannot be read
+    interval: 1m
+    input_series:
+      - series: openjbod_powered{tank="shelf-a"}
+        values: 1x60
+      - series: openjbod_fan_fault{tank="shelf-a"}
+        values: 1x60
+      - series: openjbod_fan_tach_valid{tank="shelf-a"}
+        values: 0x20 stale _x39
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: FanFault
+      - eval_time: 50m
+        alertname: FanFault
+
+  - name: v1.0.0-rc sends no tach_valid, so any fault alerts
+    interval: 1m
+    input_series:
+      - series: openjbod_powered{tank="shelf-a"}
+        values: 1x20
+      - series: openjbod_fan_fault{tank="shelf-a"}
+        values: 0x9 1x10
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: FanFault
+      - eval_time: 15m
+        alertname: FanFault
+        exp_alerts: *fan_fault
+
+  - name: a fan that stops because the shelf is off is not a fault
+    interval: 1m
+    input_series:
+      - series: openjbod_powered{tank="shelf-a"}
+        values: 1x9 0x10
+      - series: openjbod_fan_fault{tank="shelf-a"}
+        values: 0x9 1x10
+      - series: openjbod_fan_tach_valid{tank="shelf-a"}
+        values: 1x9 0x10
+    alert_rule_test:
+      - eval_time: 18m
+        alertname: FanFault
+
+  - name: an unreadable fan controller alerts
+    interval: 1m
+    input_series:
+      - series: openjbod_fan_valid{tank="shelf-a"}
+        values: 1x9 0x10
+      - series: openjbod_fan_fault{tank="shelf-a"}
+        values: 0x9 stale
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: FanUnreadable
+      - eval_time: 16m
+        alertname: FanUnreadable
+        exp_alerts:
+          - exp_labels: {severity: warning, tank: shelf-a}
+            exp_annotations:
+              summary: the board cannot read its fan controller on shelf-a
+
+  - name: a board that never wrote a file alerts
+    interval: 1m
+    input_series:
+      - series: tankard_up{tank="shelf-b"}
+        values: 1x20
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: TankardAbsent
+        exp_alerts:
+          - exp_labels: {severity: warning, tank: shelf-a}
+            exp_annotations:
+              summary: no tankard metrics for shelf-a
+
+  - name: a board that writes its file is not absent
+    interval: 1m
+    input_series:
+      - series: tankard_up{tank="shelf-a"}
+        values: 0x20
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: TankardAbsent

@@ -11,7 +11,7 @@ A host-side daemon and CLI for [OpenJBOD](https://github.com/OpenJBOD) boards ru
 - The client is typed for the whole Tank API, bearer token only, never cookies. Types are lenient on unknown fields and strict on fields we read, except the fan fields that v1.0.0-rc does not send.
 
 ## Invariants
-- Fail closed for data, fail hot for hardware. Any unknown drive temperature gives a 100% target.
+- Fail closed for data, fail hot for hardware. Any unknown drive temperature gives a 100% target. In drive mode that includes a drive pulled while the shelf is on: the fan holds 100% until the drive is back, the shelf is power cycled or the daemon restarts.
 - The daemon exits at startup if `metrics.dir` takes no file or `metrics.listen` cannot be bound, and reports ready only after both. A write or an accept that fails later is logged and the loop goes on; the `TankardStale` and `TankardScrapeFailed` alerts cover them.
 - `power off` runs `power.off_guard` first. Only exit 0 within the timeout allows the off; a nonzero exit, signal, timeout, spawn failure, bad config or absent guard refuses with exit 3 and never contacts the board.
 - The guard runs in its own process group with a bounded wait, and the group is killed with a POSIX `kill -s KILL -- -PID` after exit or timeout, so a leftover child cannot hang the call. A child stuck in the kernel is waited for 1 s after the kill, then left behind; smartctl runs the same way.

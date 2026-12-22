@@ -19,7 +19,7 @@ tankard_fan_target_percent{tank="shelf-a"} 42
 ...
 ```
 
-**Status: early, pre-releases only.** By default the daemon is in shadow mode: it exports the fan target but never sets the fan. `fan.mode = "drive"` sets it, and is refused unless the board takes the fan back from a silent host; otherwise a daemon that dies would leave the fan stuck at its last speed. Tank `main` can do that ([#12](https://github.com/OpenJBOD/tank/pull/12)), but it is off by default and in no release yet. Drive mode has not turned a real fan yet. [DESIGN.md](DESIGN.md) has the conditions.
+**Status: early, pre-releases only.** By default the daemon is in shadow mode: it exports the fan target but never sets the fan. `fan.mode = "drive"` sets it, and is refused unless the board takes the fan back from a silent host; otherwise a daemon that dies would leave the fan stuck at its last speed. Tank `main` can do that ([#12](https://github.com/OpenJBOD/tank/pull/12)), but it is off by default and in no release yet. In drive mode, after a drive is pulled while the shelf is on, the fan holds 100% until the drive is back, the shelf is power cycled or the daemon restarts. Drive mode has not turned a real fan yet. [DESIGN.md](DESIGN.md) has the conditions.
 
 ## Requirements
 

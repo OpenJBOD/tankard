@@ -22,6 +22,7 @@ DynamicUser=yes
 SupplementaryGroups=disk
 AmbientCapabilities=CAP_SYS_RAWIO
 CapabilityBoundingSet=CAP_SYS_RAWIO
+# No ProtectClock=: it implies DeviceAllow=, which hides the drives from smartctl.
 IPAddressDeny=any
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 ProtectSystem=strict
@@ -37,7 +38,6 @@ MemoryDenyWriteExecute=yes
 NoNewPrivileges=yes
 SystemCallFilter=@system-service
 SystemCallArchitectures=native
-ProtectClock=yes
 ProtectHostname=yes
 ProtectKernelLogs=yes
 ProtectProc=invisible

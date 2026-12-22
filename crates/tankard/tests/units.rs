@@ -35,6 +35,13 @@ fn template_is_per_instance_and_hardened() {
             "{forbidden} belongs in the per-instance host drop-in"
         );
     }
+    // Each of these sets or implies a device filter, and smartctl loses the drives.
+    for closes_dev in ["ProtectClock=", "PrivateDevices=", "DevicePolicy="] {
+        assert!(
+            u.lines().all(|l| !l.starts_with(closes_dev)),
+            "{closes_dev} hides the drives from smartctl"
+        );
+    }
     assert!(
         u.lines()
             .all(|l| l.starts_with('#') || !l.contains("fan release")),

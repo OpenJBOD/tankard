@@ -40,8 +40,12 @@ fn board_text(resp: &mut ureq::http::Response<ureq::Body>) -> String {
             .iter()
             .find_map(|k| v[*k].as_str().map(str::to_owned))
     });
-    said.unwrap_or(text)
-        .chars()
+    one_line(&said.unwrap_or(text))
+}
+
+/// Foreign text for a log line: at most 200 characters, no control characters.
+pub(crate) fn one_line(text: &str) -> String {
+    text.chars()
         .take(200)
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()

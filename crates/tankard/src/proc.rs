@@ -1,7 +1,7 @@
 //! Run a child process with a deadline, std only.
 
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -23,11 +23,32 @@ fn kill_group(pid: u32) {
         .status();
 }
 
+/// How long a killed child may take to go away before it counts as stuck.
+const REAP: Duration = Duration::from_secs(1);
+
+/// Wait for a killed child. Gives it back when it is still there after `grace`:
+/// a process blocked in the kernel ignores even SIGKILL until the kernel returns.
+fn reap(mut child: Child, grace: Duration) -> Option<Child> {
+    let end = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(None) if Instant::now() >= end => return Some(child),
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            _ => return None,
+        }
+    }
+}
+
 /// Run `argv` in its own process group. The deadline bounds the whole call;
 /// the group is killed on exit and at the deadline.
 pub fn run(argv: &[String], timeout: Duration) -> Outcome {
+    run_tracked(argv, timeout).0
+}
+
+/// `run`, plus the child if it is still there after the kill.
+pub fn run_tracked(argv: &[String], timeout: Duration) -> (Outcome, Option<Child>) {
     let Some((prog, args)) = argv.split_first() else {
-        return Outcome::Spawn("empty argv".into());
+        return (Outcome::Spawn("empty argv".into()), None);
     };
     let mut cmd = Command::new(prog);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped());
@@ -38,7 +59,7 @@ pub fn run(argv: &[String], timeout: Duration) -> Outcome {
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return Outcome::Spawn(format!("{prog}: {e}")),
+        Err(e) => return (Outcome::Spawn(format!("{prog}: {e}")), None),
     };
     let pid = child.id();
     let mut out = child.stdout.take();
@@ -59,24 +80,23 @@ pub fn run(argv: &[String], timeout: Duration) -> Outcome {
             Err(e) => {
                 kill_group(pid);
                 let _ = child.kill();
-                let _ = child.wait();
-                return Outcome::Spawn(format!("{prog}: {e}"));
+                return (Outcome::Spawn(format!("{prog}: {e}")), reap(child, REAP));
             }
         }
     };
     kill_group(pid);
     let Some(st) = status else {
         let _ = child.kill();
-        let _ = child.wait();
-        return Outcome::Timeout;
+        return (Outcome::Timeout, reap(child, REAP));
     };
     let Ok(stdout) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) else {
-        return Outcome::Timeout;
+        return (Outcome::Timeout, None);
     };
-    match st.code() {
+    let outcome = match st.code() {
         Some(c) => Outcome::Exit(c, stdout),
         None => Outcome::Signal,
-    }
+    };
+    (outcome, None)
 }
 
 #[cfg(all(test, unix))]
@@ -109,6 +129,16 @@ mod tests {
         let (o, d) = bounded("sleep 600 & sleep 600", 1);
         assert_eq!(o, Outcome::Timeout);
         assert!(d < Duration::from_secs(3), "took {d:?}");
+    }
+
+    #[test]
+    fn a_child_that_does_not_die_is_handed_back() {
+        let child = Command::new("sleep").arg("30").spawn().unwrap();
+        let t = Instant::now();
+        let mut child = reap(child, Duration::from_millis(50)).expect("still running");
+        assert!(t.elapsed() < Duration::from_secs(5));
+        child.kill().unwrap();
+        assert!(reap(child, Duration::from_secs(5)).is_none());
     }
 
     #[test]

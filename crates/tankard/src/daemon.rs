@@ -4,13 +4,14 @@ use crate::client::{self, DeviceInfo, Reader};
 use crate::config::Config;
 use crate::fan::{self, Controller, Params, interpolate};
 use crate::metrics::{self, FanShadow, Snapshot};
-use crate::smart::{self, Reading};
+use crate::smart::{self, Poller, Reading};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Intervals {
     pub board: Duration,
+    /// Drive temperatures count as unknown once they are two of these old.
     pub smart: Duration,
 }
 
@@ -29,8 +30,14 @@ pub struct Daemon<'a> {
     client: Reader,
     controller: Controller,
     intervals: Intervals,
+    smart: Poller,
     drives: Vec<(String, Reading)>,
+    /// Start of the round `drives` came from.
+    drives_at: Option<Instant>,
+    /// Start of the last round asked for.
     last_smart: Option<Instant>,
+    /// Why each unknown drive is unknown, as last logged.
+    unread: BTreeMap<String, String>,
     tank_curve: Option<Vec<(f64, f64)>>,
     prev_uptime: Option<u64>,
     reboots_seen: u64,
@@ -80,8 +87,11 @@ impl<'a> Daemon<'a> {
             client,
             controller,
             intervals,
+            smart: Poller::new(cfg.smart.clone()),
             drives: Vec::new(),
+            drives_at: None,
             last_smart: None,
+            unread: BTreeMap::new(),
             tank_curve: None,
             prev_uptime: None,
             reboots_seen: 0,
@@ -126,15 +136,46 @@ impl<'a> Daemon<'a> {
             _ => None,
         });
 
+        self.take_round(Duration::ZERO);
         if powered == Some(false) {
             self.drives.clear();
+            self.drives_at = None;
             self.last_smart = None;
-        } else if self
-            .last_smart
-            .is_none_or(|t| now.duration_since(t) >= self.intervals.smart)
+        } else if !self.smart.busy()
+            && self
+                .last_smart
+                .is_none_or(|t| now.duration_since(t) >= self.intervals.smart)
         {
             self.last_smart = Some(now);
-            self.read_smart(status.is_some(), beat);
+            if status.is_some() {
+                match self.client.settings() {
+                    Ok(s) => self.tank_curve = Some(s.environment.curve_points()),
+                    Err(e) => log(4, &format!("settings read failed: {e}")),
+                }
+            }
+            self.smart.start(now);
+            // Without this the first target is always 100, and it takes minutes to ramp down.
+            if self.drives.is_empty() {
+                self.take_round(self.intervals.board / 2);
+            }
+        }
+        let limit = self.intervals.smart * 2;
+        let late = self
+            .drives_at
+            .is_some_and(|t| now.duration_since(t) > limit);
+        if news(&mut self.failing, "smartctl", late.then_some("late")) {
+            log(
+                4,
+                &format!(
+                    "drive temperatures are over {} s old, counted as unknown",
+                    limit.as_secs()
+                ),
+            );
+        }
+        if late {
+            for (_, r) in &mut self.drives {
+                *r = Reading::Unknown;
+            }
         }
         beat();
 
@@ -187,39 +228,49 @@ impl<'a> Daemon<'a> {
         metrics::write(&self.cfg.metrics.dir, self.name, &body)
     }
 
-    fn read_smart(&mut self, board_up: bool, beat: &mut dyn FnMut()) {
-        if board_up {
-            match self.client.settings() {
-                Ok(s) => self.tank_curve = Some(s.environment.curve_points()),
-                Err(e) => log(4, &format!("settings read failed: {e}")),
-            }
+    /// Take over the smartctl round that ended. One asked for before a power off is dropped.
+    fn take_round(&mut self, wait: Duration) {
+        let Some(round) = self.smart.finished(wait) else {
+            return;
+        };
+        if self.last_smart != Some(round.started) {
+            return;
         }
-        let timeout = Duration::from_secs(self.cfg.smart.timeout_secs);
-        let mut seen = Vec::new();
-        for pat in &self.cfg.smart.devices {
-            let found = smart::expand(pat);
-            if found.is_empty() {
-                log(4, &format!("no device matches {pat}"));
-                seen.push((pat.clone(), Reading::Unknown));
-            }
-            for p in found {
-                let d = p.to_string_lossy().into_owned();
-                let name = p
-                    .file_name()
-                    .map_or(d.clone(), |n| n.to_string_lossy().into_owned());
-                seen.push((name, smart::read(&self.cfg.smart.smartctl, &d, timeout)));
-                beat();
-            }
+        for line in new_failures(&self.unread, &round.failed) {
+            log(4, &line);
         }
-        self.drives = seen;
+        self.unread = round.failed;
+        self.drives = round.drives;
+        self.drives_at = Some(round.started);
     }
 }
 
-/// Never returns Ok. READY after the first round, WATCHDOG after every round.
+/// One log line per reason, naming the drives that did not have it last round.
+fn new_failures(before: &BTreeMap<String, String>, now: &BTreeMap<String, String>) -> Vec<String> {
+    let mut by_reason: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (drive, why) in now {
+        if before.get(drive) != Some(why) {
+            by_reason.entry(why).or_default().push(drive);
+        }
+    }
+    by_reason
+        .iter()
+        .map(|(why, drives)| format!("drive read failed: {}: {why}", drives.join(", ")))
+        .collect()
+}
+
+/// Never returns Ok. READY once `metrics.dir` takes a file, before the first poll;
+/// WATCHDOG at every poll, however long smartctl takes.
 pub fn run(name: &str, cfg: &Config, token: &str, intervals: Intervals) -> Result<(), String> {
     let client = Reader::new(&cfg.tank.url, token, &cfg.tls).map_err(|e| e.to_string())?;
     let mut d = Daemon::new(name, cfg, client, intervals)?;
-    let mut ready = false;
+    metrics::probe(&cfg.metrics.dir, name).map_err(|e| {
+        format!(
+            "cannot write to metrics.dir {}: {e}",
+            cfg.metrics.dir.display()
+        )
+    })?;
+    let _ = crate::notify::notify("READY=1");
     let mut beat = || {
         let _ = crate::notify::notify("WATCHDOG=1");
     };
@@ -231,10 +282,6 @@ pub fn run(name: &str, cfg: &Config, token: &str, intervals: Intervals) -> Resul
         if let Err(e) = d.tick(start, unix, &mut beat) {
             log(3, &format!("metrics write failed: {e}"));
         }
-        if !ready {
-            let _ = crate::notify::notify("READY=1");
-            ready = true;
-        }
         beat();
         while start.elapsed() < intervals.board {
             std::thread::sleep(Duration::from_millis(250));
@@ -245,6 +292,24 @@ pub fn run(name: &str, cfg: &Config, token: &str, intervals: Intervals) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drive_failures_are_grouped_and_logged_once_per_change() {
+        let map = |v: &[(&str, &str)]| -> BTreeMap<String, String> {
+            v.iter().map(|(d, w)| ((*d).into(), (*w).into())).collect()
+        };
+        let gone = map(&[("d1", "cannot run"), ("d2", "cannot run")]);
+        assert_eq!(
+            new_failures(&map(&[]), &gone),
+            ["drive read failed: d1, d2: cannot run"]
+        );
+        assert!(new_failures(&gone, &gone).is_empty());
+        assert_eq!(
+            new_failures(&gone, &map(&[("d1", "cannot run"), ("d2", "no answer")])),
+            ["drive read failed: d2: no answer"]
+        );
+        assert!(new_failures(&gone, &map(&[])).is_empty());
+    }
 
     #[test]
     fn a_failed_read_is_news_once_per_change() {

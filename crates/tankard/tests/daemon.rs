@@ -274,6 +274,151 @@ fn sd_notify_ready_and_watchdog_from_the_binary() {
     kill(d);
 }
 
+#[test]
+fn unwritable_metrics_dir_exits_before_ready() {
+    let r = Rig::new("a", "tok-a");
+    std::fs::remove_dir(&r.prom).unwrap();
+    let rx = UnixDatagram::bind(&r.notify).unwrap();
+    rx.set_nonblocking(true).unwrap();
+    let mut d = r
+        .command(&["run"])
+        .env("NOTIFY_SOCKET", &r.notify)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while d.try_wait().unwrap().is_none() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let exit = d.try_wait().unwrap();
+    let log = logged(d);
+    assert_eq!(exit.and_then(|e| e.code()), Some(1), "{log}");
+    assert!(log.contains(r.prom.to_str().unwrap()), "{log}");
+    assert!(rx.recv(&mut [0u8; 64]).is_err(), "notified before exit");
+    assert!(r.mock.log().is_empty(), "board contacted");
+}
+
+#[test]
+fn slow_smartctl_holds_up_neither_ready_nor_watchdog() {
+    let r = Rig::new("a", "tok-a");
+    r.drive("ata-D1", Some(&Rig::temp_json(30)));
+    r.slow_smartctl(20);
+    let cfg = std::fs::read_to_string(&r.cfg).unwrap();
+    std::fs::write(
+        &r.cfg,
+        cfg.replace("\ntimeout_secs = 5", "\ntimeout_secs = 30"),
+    )
+    .unwrap();
+    let rx = UnixDatagram::bind(&r.notify).unwrap();
+    rx.set_read_timeout(Some(Duration::from_secs(12))).unwrap();
+    let start = Instant::now();
+    let d = r
+        .command(&["run"])
+        .env("NOTIFY_SOCKET", &r.notify)
+        .spawn()
+        .unwrap();
+    let mut got = Vec::new();
+    let mut buf = [0u8; 64];
+    // Two beats a round, so the third belongs to the second round.
+    while got.len() < 4 {
+        let Ok(n) = rx.recv(&mut buf) else { break };
+        got.push(String::from_utf8_lossy(&buf[..n]).into_owned());
+    }
+    let took = start.elapsed();
+    let t = std::fs::read_to_string(r.prom_file()).unwrap_or_default();
+    kill(d);
+    assert_eq!(got, ["READY=1", "WATCHDOG=1", "WATCHDOG=1", "WATCHDOG=1"]);
+    assert!(took < Duration::from_secs(15), "took {took:?}");
+    assert_eq!(series(&t, "tankard_up").as_deref(), Some("1"));
+    assert_eq!(
+        series(&t, "tankard_fan_target_percent").as_deref(),
+        Some("100")
+    );
+}
+
+#[test]
+fn missing_smartctl_is_one_log_line() {
+    let r = Rig::new("a", "tok-a");
+    r.drive("ata-D1", None);
+    r.drive("ata-D2", None);
+    std::fs::remove_file(r.dir.join("smartctl")).unwrap();
+    let d = r.spawn_daemon();
+    r.wait_prom(15, |t| t.contains("tankard_drive_read_ok"));
+    let log = logged(d);
+    let lines: Vec<_> = log.lines().filter(|l| l.contains("smartctl")).collect();
+    assert_eq!(lines.len(), 1, "{log}");
+    assert!(
+        lines[0].contains("drive read failed: ata-D1, ata-D2: cannot run "),
+        "{log}"
+    );
+}
+
+#[test]
+fn polls_keep_going_and_old_drive_temperatures_are_unknown() {
+    let r = Rig::new("a", "tok-a");
+    r.drive("ata-D1", Some(&Rig::temp_json(30)));
+    let cfg = Config::load(&r.cfg).unwrap();
+    let client = Reader::new(&r.mock.url(), "tok-a", &TlsSection::http()).unwrap();
+    let mut d = Daemon::new("a", &cfg, client, Intervals::default()).unwrap();
+    let t0 = Instant::now();
+    let mut tick = |secs: u64| {
+        let start = Instant::now();
+        d.tick(t0 + Duration::from_secs(secs), secs, &mut || ())
+            .unwrap();
+        let t = std::fs::read_to_string(r.prom_file()).unwrap();
+        (t, start.elapsed())
+    };
+    let target = |t: &str| series(t, "tankard_fan_target_percent").unwrap();
+    assert_eq!(target(&tick(0).0), "42");
+    r.slow_smartctl(4);
+    for secs in [60, 70, 120] {
+        let (t, took) = tick(secs);
+        assert_eq!(target(&t), "42", "at {secs} s");
+        assert!(took < Duration::from_secs(1), "at {secs} s took {took:?}");
+    }
+    let (t, _) = tick(121);
+    assert_eq!(target(&t), "100");
+    assert_eq!(series(&t, "tankard_drive_read_ok").as_deref(), Some("0"));
+    assert!(!t.contains("tankard_drive_temp_celsius"), "{t}");
+    // Settings are read once per round asked for: at 0 and 60, not again while that one runs.
+    let log = r.mock.log();
+    assert_eq!(log.iter().filter(|l| l.path == "/api/settings").count(), 2);
+    let end = Instant::now() + Duration::from_secs(15);
+    while series(&tick(122).0, "tankard_drive_temp_celsius").is_none() {
+        assert!(Instant::now() < end, "the slow round never arrived");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_round_from_before_a_power_off_is_dropped() {
+    let r = Rig::new("a", "tok-a");
+    r.drive("ata-D1", Some(&Rig::temp_json(30)));
+    r.slow_smartctl(1);
+    let cfg = Config::load(&r.cfg).unwrap();
+    let client = Reader::new(&r.mock.url(), "tok-a", &TlsSection::http()).unwrap();
+    let iv = Intervals {
+        board: Duration::from_millis(10),
+        ..Intervals::default()
+    };
+    let mut d = Daemon::new("a", &cfg, client, iv).unwrap();
+    let t0 = Instant::now();
+    d.tick(t0, 0, &mut || ()).unwrap();
+    r.mock.set_powered(false);
+    d.tick(t0 + Duration::from_secs(10), 10, &mut || ())
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    r.mock.set_powered(true);
+    d.tick(t0 + Duration::from_secs(20), 20, &mut || ())
+        .unwrap();
+    let t = std::fs::read_to_string(r.prom_file()).unwrap();
+    assert!(!t.contains("tankard_drive"), "{t}");
+    assert_eq!(
+        series(&t, "tankard_fan_target_percent").as_deref(),
+        Some("100")
+    );
+}
+
 /// Stop the daemon and return what it logged.
 fn logged(mut d: std::process::Child) -> String {
     let _ = d.kill();

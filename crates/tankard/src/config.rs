@@ -108,7 +108,7 @@ fn default_smart_timeout() -> u64 {
     15
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SmartSection {
     /// Absolute path of smartctl (a unit has no useful PATH).

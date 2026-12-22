@@ -5,7 +5,7 @@
 use crate::client::{DeviceInfo, Status};
 use crate::smart::Reading;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// What the fan loop concluded this round (shadow: nothing was written).
 #[derive(Debug, Clone, PartialEq)]
@@ -195,15 +195,23 @@ pub fn file_name(tank: &str) -> String {
     format!("tankard-{tank}.prom")
 }
 
-/// Write `body` atomically into `dir`.
-pub fn write(dir: &Path, tank: &str, body: &str) -> io::Result<()> {
-    let name = file_name(tank);
-    let tmp = dir.join(format!(".{name}.tmp"));
+/// Write the temp file next to the target.
+fn write_tmp(dir: &Path, tank: &str, body: &str) -> io::Result<PathBuf> {
+    let tmp = dir.join(format!(".{}.tmp", file_name(tank)));
     let mut f = std::fs::File::create(&tmp)?;
     f.write_all(body.as_bytes())?;
     f.sync_all()?;
-    drop(f);
-    std::fs::rename(&tmp, dir.join(name))
+    Ok(tmp)
+}
+
+/// Write `body` atomically into `dir`.
+pub fn write(dir: &Path, tank: &str, body: &str) -> io::Result<()> {
+    std::fs::rename(write_tmp(dir, tank, body)?, dir.join(file_name(tank)))
+}
+
+/// Check that `dir` takes a file, and leave nothing behind.
+pub fn probe(dir: &Path, tank: &str) -> io::Result<()> {
+    std::fs::remove_file(write_tmp(dir, tank, "probe\n")?)
 }
 
 #[cfg(test)]
@@ -225,6 +233,16 @@ mod tests {
             fan: &DUMMY,
             reboots_seen: 0,
         }
+    }
+
+    #[test]
+    fn probe_leaves_nothing_and_needs_the_directory() {
+        let dir = std::env::temp_dir().join(format!("tankard-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        probe(&dir, "a").unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        std::fs::remove_dir(&dir).unwrap();
+        assert!(probe(&dir, "a").is_err());
     }
 
     #[test]

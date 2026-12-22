@@ -1,9 +1,14 @@
 //! Drive temperatures from smartctl. `-n standby` keeps polling from spinning a drive up.
 
-use crate::proc::{Outcome, run};
+use crate::client::one_line;
+use crate::config::SmartSection;
+use crate::proc::{Outcome, run_tracked};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::process::Child;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Reading {
@@ -36,27 +41,45 @@ struct Temp {
     current: Option<f64>,
 }
 
-pub fn parse(json: &str) -> Reading {
+/// A temperature or standby, else why there is none.
+pub fn parse(json: &str) -> Result<Reading, String> {
     let Ok(o) = serde_json::from_str::<Out>(json) else {
-        return Reading::Unknown;
+        return Err("no JSON in the answer".into());
     };
     if o.smartctl
         .messages
         .iter()
         .any(|m| m.string.to_ascii_uppercase().contains("STANDBY"))
     {
-        return Reading::Standby;
+        return Ok(Reading::Standby);
     }
     match o.temperature.and_then(|t| t.current) {
-        Some(c) if c.is_finite() && (-50.0..=150.0).contains(&c) => Reading::Celsius(c),
-        _ => Reading::Unknown,
+        Some(c) if c.is_finite() && (-50.0..=150.0).contains(&c) => Ok(Reading::Celsius(c)),
+        Some(c) => Err(format!("impossible temperature {c}")),
+        None => {
+            let said: Vec<_> = o.smartctl.messages.into_iter().map(|m| m.string).collect();
+            Err(one_line(&format!("no temperature: {}", said.join("; ")))
+                .trim_end_matches(": ")
+                .to_owned())
+        }
     }
 }
+
+/// Children that outlived their kill, by device path.
+type Stuck = BTreeMap<String, Child>;
 
 /// Read one device. smartctl exit status is a bitmask: bits 0 to 2 mean the
 /// command failed or the drive is asleep (standby is exit 2 with a message),
 /// the upper bits only report drive health, so they do not void the reading.
-pub fn read(smartctl: &str, dev: &str, timeout: Duration) -> Reading {
+fn read(
+    smartctl: &str,
+    dev: &str,
+    timeout: Duration,
+    stuck: &mut Stuck,
+) -> Result<Reading, String> {
+    if stuck.contains_key(dev) {
+        return Err("skipped, the last smartctl is still stuck".into());
+    }
     let argv = [
         smartctl.to_owned(),
         "--json".into(),
@@ -65,9 +88,98 @@ pub fn read(smartctl: &str, dev: &str, timeout: Duration) -> Reading {
         "-A".into(),
         dev.to_owned(),
     ];
-    match run(&argv, timeout) {
-        Outcome::Exit(_, out) => parse(&out),
-        _ => Reading::Unknown,
+    let (outcome, left) = run_tracked(&argv, timeout);
+    if let Some(child) = left {
+        stuck.insert(dev.to_owned(), child);
+    }
+    match outcome {
+        Outcome::Exit(code, out) => {
+            parse(&out).map_err(|why| format!("smartctl exit {code}, {why}"))
+        }
+        Outcome::Signal => Err("smartctl was killed by a signal".into()),
+        Outcome::Timeout => Err(format!("no answer in {} s", timeout.as_secs())),
+        Outcome::Spawn(e) => Err(format!("cannot run {e}")),
+    }
+}
+
+/// One pass over all drives.
+pub struct Round {
+    pub started: Instant,
+    pub drives: Vec<(String, Reading)>,
+    /// Why each unknown drive is unknown.
+    pub failed: BTreeMap<String, String>,
+}
+
+fn round(cfg: &SmartSection, started: Instant, stuck: &mut Stuck) -> Round {
+    stuck.retain(|_, child| matches!(child.try_wait(), Ok(None)));
+    let timeout = Duration::from_secs(cfg.timeout_secs);
+    let mut drives = Vec::new();
+    let mut failed = BTreeMap::new();
+    for pat in &cfg.devices {
+        let found = expand(pat);
+        if found.is_empty() {
+            failed.insert(pat.clone(), "no device matches".into());
+            drives.push((pat.clone(), Reading::Unknown));
+        }
+        for p in found {
+            let d = p.to_string_lossy().into_owned();
+            let name = p
+                .file_name()
+                .map_or(d.clone(), |n| n.to_string_lossy().into_owned());
+            let reading = read(&cfg.smartctl, &d, timeout, stuck).unwrap_or_else(|why| {
+                failed.insert(name.clone(), why);
+                Reading::Unknown
+            });
+            drives.push((name, reading));
+        }
+    }
+    Round {
+        started,
+        drives,
+        failed,
+    }
+}
+
+/// smartctl on its own thread, so a slow or stuck drive never holds up the caller.
+pub struct Poller {
+    ask: Sender<Instant>,
+    done: Receiver<Round>,
+    busy: bool,
+}
+
+impl Poller {
+    pub fn new(cfg: SmartSection) -> Poller {
+        let (ask, asked) = mpsc::channel();
+        let (tx, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut stuck = Stuck::new();
+            for started in asked {
+                if tx.send(round(&cfg, started, &mut stuck)).is_err() {
+                    return;
+                }
+            }
+        });
+        Poller {
+            ask,
+            done,
+            busy: false,
+        }
+    }
+
+    /// True from `start` until `finished` returns that round.
+    pub fn busy(&self) -> bool {
+        self.busy
+    }
+
+    pub fn start(&mut self, now: Instant) {
+        self.busy = self.ask.send(now).is_ok();
+    }
+
+    /// The round that ended, waiting at most `wait` for it.
+    pub fn finished(&mut self, wait: Duration) -> Option<Round> {
+        let round = self.done.recv_timeout(wait).ok()?;
+        self.busy = false;
+        Some(round)
     }
 }
 
@@ -136,13 +248,13 @@ mod tests {
     #[test]
     fn parses_temperature() {
         let j = r#"{"smartctl":{"exit_status":0},"temperature":{"current":34}}"#;
-        assert_eq!(parse(j), Reading::Celsius(34.0));
+        assert_eq!(parse(j), Ok(Reading::Celsius(34.0)));
     }
 
     #[test]
     fn standby_is_cool_not_unknown() {
         let j = r#"{"smartctl":{"exit_status":2,"messages":[{"string":"Device is in STANDBY mode, exit(2)","severity":"information"}]}}"#;
-        assert_eq!(parse(j), Reading::Standby);
+        assert_eq!(parse(j), Ok(Reading::Standby));
         assert_eq!(
             hottest(&[Reading::Standby, Reading::Celsius(30.0)], 20.0),
             Some(30.0)
@@ -152,21 +264,61 @@ mod tests {
 
     #[test]
     fn failure_is_unknown() {
-        assert_eq!(parse("not json"), Reading::Unknown);
-        assert_eq!(parse(r#"{"smartctl":{"exit_status":1}}"#), Reading::Unknown);
+        assert!(parse("not json").is_err());
         assert_eq!(
-            parse(r#"{"temperature":{"current":900}}"#),
-            Reading::Unknown
+            parse(r#"{"smartctl":{"exit_status":1}}"#).unwrap_err(),
+            "no temperature"
+        );
+        assert!(parse(r#"{"temperature":{"current":900}}"#).is_err());
+        let j = r#"{"smartctl":{"messages":[{"string":"Smartctl open device: /dev/x failed: No such device","severity":"error"}],"exit_status":2}}"#;
+        assert_eq!(
+            parse(j).unwrap_err(),
+            "no temperature: Smartctl open device: /dev/x failed: No such device"
         );
         assert_eq!(hottest(&[], 20.0), None);
         assert_eq!(
             hottest(&[Reading::Celsius(30.0), Reading::Unknown], 20.0),
             None
         );
-        assert_eq!(
-            read("/nonexistent/smartctl", "/dev/x", Duration::from_secs(1)),
-            Reading::Unknown
+        let why = read(
+            "/nonexistent/smartctl",
+            "/dev/x",
+            Duration::from_secs(1),
+            &mut Stuck::new(),
+        )
+        .unwrap_err();
+        assert!(
+            why.starts_with("cannot run /nonexistent/smartctl: "),
+            "{why}"
         );
+    }
+
+    /// `/bin/cat` stands in for smartctl: it runs, and it is not JSON.
+    #[test]
+    fn a_stuck_drive_is_skipped_until_its_smartctl_is_gone() {
+        let cfg = SmartSection {
+            smartctl: "/bin/cat".into(),
+            devices: vec!["/dev/null".into(), "/dev/zero".into()],
+            timeout_secs: 5,
+        };
+        let why = |stuck: &mut Stuck| {
+            let r = round(&cfg, Instant::now(), stuck);
+            assert!(r.drives.iter().all(|(_, d)| *d == Reading::Unknown));
+            (r.failed["null"].clone(), r.failed["zero"].clone())
+        };
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let mut stuck = Stuck::from([("/dev/null".to_owned(), child)]);
+        let (null, zero) = why(&mut stuck);
+        assert!(null.contains("still stuck"), "{null}");
+        assert!(zero.starts_with("smartctl exit 1, "), "{zero}");
+        stuck.get_mut("/dev/null").unwrap().kill().unwrap();
+        stuck.get_mut("/dev/null").unwrap().wait().unwrap();
+        let (null, _) = why(&mut stuck);
+        assert!(null.starts_with("smartctl exit 1, "), "{null}");
+        assert!(stuck.is_empty());
     }
 
     #[test]

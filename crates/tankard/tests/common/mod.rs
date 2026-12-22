@@ -76,6 +76,7 @@ impl Rig {
         std::fs::write(
             &smartctl,
             "#!/bin/sh\nd=\"$(dirname \"$0\")\"\nfor a; do last=\"$a\"; done\necho \"$@\" >> \"$d/calls.log\"\n\
+             [ -f \"$d/slow\" ] && sleep \"$(cat \"$d/slow\")\"\n\
              f=\"$d/fixture-$(basename \"$last\").json\"\n[ -f \"$f\" ] || exit 1\ncat \"$f\"\n",
         )
         .unwrap();
@@ -118,6 +119,11 @@ impl Rig {
         if let Some(j) = json {
             std::fs::write(self.dir.join(format!("fixture-{id}.json")), j).unwrap();
         }
+    }
+
+    /// Make every later smartctl call take this long.
+    pub fn slow_smartctl(&self, secs: u32) {
+        std::fs::write(self.dir.join("slow"), secs.to_string()).unwrap();
     }
 
     pub fn temp_json(c: u32) -> String {

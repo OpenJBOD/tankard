@@ -453,6 +453,10 @@ fn v1_0_0_rc_has_fan_gauges_without_tach_valid() {
     let log = logged(d);
     assert_eq!(series(&t, "openjbod_fan_valid").as_deref(), Some("1"));
     assert_eq!(series(&t, "openjbod_fan_rpm").as_deref(), Some("1200"));
+    assert_eq!(
+        series(&t, "tankard_fan_target_percent").as_deref(),
+        Some("42")
+    );
     assert!(!t.contains("openjbod_fan_tach_valid"), "{t}");
     assert!(t.contains("build=\"1.0.0 (9091a1e)\""), "{t}");
     assert!(!log.contains("read failed"), "{log}");

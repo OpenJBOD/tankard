@@ -2,7 +2,7 @@
 
 ## Unreleased
 - `fan.mode = "drive"` (default `shadow`): posts the fan target each tick while the board advertises `fan_external_timeout_s`, has external control on, a stored calibration and no calibration running; `tankard_fan_driving` shows whether it took.
-- fix: the board's minimum drive is part of the floor; in drive mode a missing one gives 100%.
+- fix: the board's minimum drive and calibrated minimum spin are part of the floor; in drive mode a missing one gives 100%.
 
 ## 0.1.0-rc.2 - 2026-12-25
 Metrics over a loopback port, so the unprivileged systemd unit needs no shared directory. The daemon is still in shadow mode: it never sets the fan. Tested on a Debian 13 virtual machine under the shipped unit, with a stand-in board and an emulated drive; not yet with a real board or drive.

@@ -16,7 +16,7 @@ A host-side daemon and CLI for [OpenJBOD](https://github.com/OpenJBOD) boards ru
 - `power off` runs `power.off_guard` first. Only exit 0 within the timeout allows the off; a nonzero exit, signal, timeout, spawn failure, bad config or absent guard refuses with exit 3 and never contacts the board.
 - The guard runs in its own process group with a bounded wait, and the group is killed with a POSIX `kill -s KILL -- -PID` after exit or timeout, so a leftover child cannot hang the call. A child stuck in the kernel is waited for 1 s after the kill, then left behind; smartctl runs the same way.
 - The guard path must be absolute (no PATH lookup); the same holds for the smartctl path.
-- The target is clamped to `[max(min_percent, board curve at the board temperature), 100]`, so it is never quieter than stock. An unknown board curve gives 100%.
+- The target is clamped to `[max(min_percent, board curve at the board temperature, the board's minimum drive, its calibrated minimum spin), 100]`, so it is never quieter than stock and never too low to start the fan. An unknown board curve or temperature gives 100%; so does an unknown minimum in drive mode.
 - Tankard never pages or notifies. The host alerts from metrics and exit codes.
 
 ## Decisions

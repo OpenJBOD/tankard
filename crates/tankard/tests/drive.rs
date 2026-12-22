@@ -336,6 +336,13 @@ fn never_below_the_board_min_drive() {
 }
 
 #[test]
+fn never_below_the_calibrated_minimum_spin() {
+    let r = capable();
+    r.mock.set_env(CAL, Some(json!(60)));
+    assert_eq!(posted(&r), 60);
+}
+
+#[test]
 fn never_below_min_percent_and_never_above_100() {
     let flat = |pct: u8| json!([{"temperature": 20.0, "fan_percent": pct}, {"temperature": 90.0, "fan_percent": pct}]);
     // Raised above the 20 the own curve gives at 30 C, so only min_percent holds it.

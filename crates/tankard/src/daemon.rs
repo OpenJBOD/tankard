@@ -117,11 +117,20 @@ fn expires(env: &Environment) -> bool {
             .is_some_and(|t| (1..=MAX_EXTERNAL_TIMEOUT_S).contains(&t))
 }
 
-/// What the board's own loop would command at `temp`; `None` when unknown.
-fn board_floor(env: Option<&Environment>, temp: Option<f64>) -> Option<f64> {
+/// What the board's own loop would command at `temp`, and never too little to
+/// start the fan; `None` when unknown. `missing` stands in for a limit the
+/// board does not report.
+fn board_floor(env: Option<&Environment>, temp: Option<f64>, missing: f64) -> Option<f64> {
     let env = env?;
-    let min_drive = env.other.get("fan_min_drive_percent")?.as_u64()?;
-    Some(interpolate(&env.curve_points(), temp?).max(min_drive as f64))
+    let limit = |key: &str| {
+        let v = env.other.get(key).and_then(Value::as_u64);
+        v.map_or(missing, |v| v as f64)
+    };
+    Some(
+        interpolate(&env.curve_points(), temp?)
+            .max(limit("fan_min_drive_percent"))
+            .max(limit("fan_cal_min_spin_percent")),
+    )
 }
 
 impl<'a> Daemon<'a> {
@@ -272,7 +281,9 @@ impl<'a> Daemon<'a> {
             let r = self.client.fan();
             tach_valid = self.note("fan", r).and_then(|f| f.fan.tach_valid);
         }
-        let floor = board_floor(self.environment.as_ref(), board_temp);
+        // v1.0.0-rc reports neither limit; shadow mode still has a target there.
+        let missing = if self.writer.is_some() { 100.0 } else { 0.0 };
+        let floor = board_floor(self.environment.as_ref(), board_temp, missing);
         let readings: Vec<Reading> = self.drives.iter().map(|(_, r)| *r).collect();
         let cool = self.controller.curve().lowest_temp();
         let (mut target, mut mode) = if powered == Some(false) {

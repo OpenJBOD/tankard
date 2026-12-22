@@ -171,6 +171,27 @@ fn drive_posts_every_tick_and_nothing_else() {
 }
 
 #[test]
+fn a_slow_smartctl_does_not_stop_the_posts() {
+    let r = capable();
+    let cfg = load(&r, Some("drive"));
+    let mut d = daemon(&r, &cfg);
+    let t0 = Instant::now();
+    tick_at(&r, &mut d, t0);
+    r.slow_smartctl(4);
+    for (i, secs) in (60..=120).step_by(10).enumerate() {
+        let start = Instant::now();
+        tick_at(&r, &mut d, t0 + Duration::from_secs(secs));
+        assert!(start.elapsed() < Duration::from_secs(1), "at {secs} s");
+        assert_eq!(sets(&r).len(), i + 2, "at {secs} s");
+        assert_eq!(sets(&r).last(), Some(&42), "at {secs} s");
+    }
+    // Two rounds without a reading: still posting, at full.
+    let t = tick_at(&r, &mut d, t0 + Duration::from_secs(121));
+    assert_eq!(driving(&t).as_deref(), Some("1"), "{t}");
+    assert_eq!(sets(&r).last(), Some(&100));
+}
+
+#[test]
 fn refuses_without_the_timeout_key() {
     let r = capable();
     r.mock.set_env(TIMEOUT, None);

@@ -82,6 +82,13 @@ fn sets(r: &Rig) -> Vec<u8> {
         .collect()
 }
 
+/// The mode and duty the board reports for its fan.
+fn board_fan(r: &Rig) -> (String, u8) {
+    let reader = Reader::new(&r.mock.url(), "tok-a", &TlsSection::http()).unwrap();
+    let f = reader.fan().unwrap();
+    (f.control.unwrap().mode, f.pwm.percent)
+}
+
 fn driving(t: &str) -> Option<String> {
     series(t, "tankard_fan_driving")
 }
@@ -389,10 +396,19 @@ fn an_unknown_drive_posts_full() {
 }
 
 #[test]
-fn an_unknown_board_temperature_posts_full() {
-    let r = capable();
-    r.mock.set_temp_source("none");
-    assert_eq!(posted(&r), 100);
+fn a_board_temperature_with_no_source_is_unknown() {
+    // The board then sends 0.0, which would pass for a cold board.
+    for m in ["shadow", "drive"] {
+        let r = capable();
+        let cfg = load(&r, Some(m));
+        let mut d = daemon(&r, &cfg);
+        let target = |t: &str| series(t, "tankard_fan_target_percent");
+        assert_eq!(target(&tick(&r, &mut d)).as_deref(), Some("42"), "{m}");
+        r.mock.set_temp_source("none");
+        assert_eq!(target(&tick(&r, &mut d)).as_deref(), Some("100"), "{m}");
+        let want: &[u8] = if m == "drive" { &[42, 100] } else { &[] };
+        assert_eq!(sets(&r), want, "{m}");
+    }
 }
 
 #[test]
@@ -453,6 +469,85 @@ fn an_unpowered_shelf_gets_no_writes() {
     assert!(mode(&t, "unpowered"), "{t}");
     assert_eq!(driving(&t).as_deref(), Some("0"));
     assert!(r.mock.writes().is_empty(), "{:?}", r.mock.writes());
+}
+
+#[test]
+fn a_hot_drive_gets_full_from_the_first_post_after_a_power_cycle() {
+    let r = capable();
+    let cfg = load(&r, Some("drive"));
+    let mut d = daemon(&r, &cfg);
+    let t0 = Instant::now();
+    tick_at(&r, &mut d, t0);
+    r.mock.set_powered(false);
+    for secs in [10, 20] {
+        let t = tick_at(&r, &mut d, t0 + Duration::from_secs(secs));
+        assert!(mode(&t, "unpowered"), "{t}");
+        assert_eq!(driving(&t).as_deref(), Some("0"), "{t}");
+    }
+    assert_eq!(sets(&r), [42], "no post while off");
+    r.drive("ata-D1", Some(&Rig::temp_json(50)));
+    r.mock.set_powered(true);
+    // Well inside the 60 s smartctl interval: the reading from before is not reused.
+    let now = t0 + Duration::from_secs(30);
+    let t = next_round(&r, &mut d, now, |t| {
+        t.contains("tankard_drive_temp_celsius{tank=\"a\",device=\"ata-D1\"} 50")
+    });
+    assert!(mode(&t, "drive"), "{t}");
+    assert_eq!(driving(&t).as_deref(), Some("1"), "{t}");
+    let after = sets(&r).split_off(1);
+    assert!(
+        !after.is_empty() && after.iter().all(|p| *p == 100),
+        "{after:?}"
+    );
+    assert_eq!(board_fan(&r), ("external".to_owned(), 100));
+}
+
+#[test]
+fn a_board_reboot_is_driven_again_on_the_next_answer() {
+    let r = capable();
+    let cfg = load(&r, Some("drive"));
+    let mut d = daemon(&r, &cfg);
+    tick(&r, &mut d);
+    r.mock.set_drop(true);
+    let t = tick(&r, &mut d);
+    assert_eq!(driving(&t).as_deref(), Some("0"), "{t}");
+    r.mock.reboot();
+    r.mock.set_drop(false);
+    assert_eq!(board_fan(&r).0, "external-expired", "the last set is gone");
+    let t = tick(&r, &mut d);
+    assert_eq!(driving(&t).as_deref(), Some("1"), "{t}");
+    assert_eq!(
+        series(&t, "tankard_board_reboots_seen_total").as_deref(),
+        Some("1"),
+        "{t}"
+    );
+    assert_eq!(
+        sets(&r),
+        [42, 95],
+        "ramps down from the 100 of a silent board"
+    );
+    assert_eq!(board_fan(&r), ("external".to_owned(), 95));
+}
+
+#[test]
+fn a_stopped_daemon_leaves_the_fan_to_the_board_timeout() {
+    let r = capable();
+    set_mode(&r, "drive");
+    let mut d = r.spawn_daemon();
+    r.wait_prom(15, |t| driving(t).as_deref() == Some("1"));
+    // What systemd sends on a stop.
+    let term = std::process::Command::new("/bin/sh")
+        .args(["-c", &format!("kill -s TERM {}", d.id())])
+        .status()
+        .unwrap();
+    assert!(term.success());
+    d.wait().unwrap();
+    assert_eq!(board_fan(&r), ("external".to_owned(), 42));
+    // Not 30 s, so the test need not wait that long.
+    r.mock.set_env(TIMEOUT, Some(json!(1)));
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(board_fan(&r), ("external-expired".to_owned(), 40));
+    assert_eq!(r.mock.writes().len(), 1, "a stop writes nothing");
 }
 
 #[test]
@@ -610,14 +705,8 @@ fn a_post_with_no_good_reply_still_gets_a_hand_back() {
 fn the_mock_expires_a_silent_host() {
     let r = capable();
     r.mock.set_env(TIMEOUT, Some(json!(1)));
-    let url = r.mock.url();
-    let tls = TlsSection::http();
-    let reader = Reader::new(&url, "tok-a", &tls).unwrap();
-    let writer = FanWriter::new(&url, "tok-a", &tls).unwrap();
-    let fan = || {
-        let f = reader.fan().unwrap();
-        (f.control.unwrap().mode, f.pwm.percent)
-    };
+    let writer = FanWriter::new(&r.mock.url(), "tok-a", &TlsSection::http()).unwrap();
+    let fan = || board_fan(&r);
     let expired = ("external-expired".to_owned(), 40);
     let held = ("external".to_owned(), 60);
     assert_eq!(fan(), expired, "no set since boot");

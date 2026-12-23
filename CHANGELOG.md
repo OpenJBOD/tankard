@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-rc.1 - 2026-12-22
+First pre-release. The daemon is in shadow mode: it never sets the fan. Tested against tank-mock, not yet on a systemd host.
+
+- fix: a board with no working temperature probe answers 0 C; the daemon took that as a cold board. It is now unknown, which makes the target 100%.
 - fix: the systemd unit no longer sets `ProtectClock=`, which kept smartctl from opening any drive.
 - fix: Tank v1.0.0-rc works: `fan` failed there because it sends no `control` or `tach_valid`. `fan` leaves out mode and board target on that firmware.
 - fix: an unreadable fan controller is no longer exported as 0 rpm with no fault. `openjbod_fan_valid` is 0, the other `openjbod_fan_*` series are absent, and `status` prints `fan unreadable`.

@@ -76,6 +76,7 @@ struct State {
     beacon: bool,
     duty_percent: u8,
     board_temp: f64,
+    temp_source: String,
     boot: Instant,
     /// Uptime already accrued at `boot`; a fresh mock starts an hour in so a reboot always lowers it.
     uptime_base_ms: u64,
@@ -172,6 +173,7 @@ impl Mock {
             beacon: false,
             duty_percent: 25,
             board_temp: 31.5,
+            temp_source: "onboard".to_owned(),
             boot: Instant::now(),
             uptime_base_ms: 3_600_000,
             environment,
@@ -312,6 +314,11 @@ impl Mock {
 
     pub fn powered(&self) -> bool {
         self.st().powered
+    }
+
+    /// `active_source` of `/api/temp`; "none" reads 0.0, as with no working probe.
+    pub fn set_temp_source(&self, source: &str) {
+        self.st().temp_source = source.to_owned();
     }
 
     pub fn set_board_temp(&self, c: f64) {
@@ -617,8 +624,8 @@ fn route(
         ("GET", "/api/temp") => js(
             200,
             json!({
-                "status": "temp_reading", "primary_source": 0, "active_source": "onboard",
-                "active_temperature": t,
+                "status": "temp_reading", "primary_source": 0, "active_source": s.temp_source,
+                "active_temperature": if s.temp_source == "none" { 0.0 } else { t },
                 "ds18b20": {"temperature": t, "valid": true, "unit": "celsius"},
                 "ds18b20_ext": {"temperature": 0.0, "valid": false, "present": false, "unit": "celsius"},
                 "rp2040": {"temperature": 36.3, "valid": true, "unit": "celsius"}

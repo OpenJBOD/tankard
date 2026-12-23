@@ -169,6 +169,20 @@ fn board_down_is_up_zero_and_hot() {
 }
 
 #[test]
+fn a_board_temperature_with_no_source_is_unknown() {
+    let r = Rig::new("a", "tok-a");
+    r.drive("ata-A1", Some(&Rig::temp_json(30)));
+    r.mock.set_temp_source("none");
+    let d = r.spawn_daemon();
+    let t = r.wait_prom(15, |t| t.contains("tankard_drive_temp_celsius{"));
+    kill(d);
+    assert_eq!(
+        series(&t, "tankard_fan_target_percent").as_deref(),
+        Some("100")
+    );
+}
+
+#[test]
 fn two_instances_do_not_interfere() {
     let a = Rig::new("a", "tok-a");
     let b = Rig::new("b", "tok-b");

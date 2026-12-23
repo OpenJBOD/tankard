@@ -182,7 +182,11 @@ impl<'a> Daemon<'a> {
         let (mut board_temp, mut tach_valid) = (None, None);
         if status.is_some() {
             let r = self.client.temp();
-            board_temp = self.note("temp", r).map(|t| t.active_temperature);
+            // The board answers 0.0 with source "none" when no probe reads.
+            board_temp = self
+                .note("temp", r)
+                .filter(|t| matches!(t.active_source.as_str(), "onboard" | "header" | "rp2040"))
+                .map(|t| t.active_temperature);
             let r = self.client.fan();
             tach_valid = self.note("fan", r).and_then(|f| f.fan.tach_valid);
         }

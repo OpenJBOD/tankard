@@ -19,13 +19,13 @@ tankard_fan_target_percent{tank="shelf-a"} 42
 ...
 ```
 
-**Status: early, no release yet, build from source.** The daemon is in shadow mode: it exports the fan target but never sets the fan. If it did, a daemon that dies would leave the fan stuck at its last speed on Tank v1.0.0-rc. Tank `main` can take the fan back after a timeout ([#12](https://github.com/OpenJBOD/tank/pull/12)), but that is off by default and in no release yet.
+**Status: early, pre-releases only.** The daemon is in shadow mode: it exports the fan target but never sets the fan. If it did, a daemon that dies would leave the fan stuck at its last speed on Tank v1.0.0-rc. Tank `main` can take the fan back after a timeout ([#12](https://github.com/OpenJBOD/tank/pull/12)), but that is off by default and in no release yet.
 
 ## Requirements
 
 - Linux with systemd, and `smartmontools`.
 - Prometheus node_exporter started with `--collector.textfile.directory`.
-- Rust 1.100 or newer to build.
+- For the released x86-64 binary, glibc 2.39 or newer (Debian 13, Ubuntu 24.04, RHEL 10, current Fedora). To build from source, Rust 1.100 or newer.
 - A board with one of these firmwares:
 
 | Tank firmware | Works |
@@ -40,11 +40,20 @@ On Unraid, use the [Unraid plugin](https://github.com/pcs3rd/unraid-openjbod-sta
 
 ## Install
 
-1. Build, and create the directories. If node_exporter already has a textfile directory, use that one and a group that can write to it.
+1. Download the binary, or build it with `cargo build --release`. Take the newest tag from the [releases page](https://gitlab.com/dunn.dev/tankard/-/releases), and `linux-arm64` on ARM.
    ```sh
-   git clone https://gitlab.com/dunn.dev/tankard && cd tankard
-   cargo build --release
-   sudo install -m 0755 target/release/tankard /usr/bin/
+   v=v0.1.0-rc.1 f=tankard-linux-amd64
+   git clone --branch $v https://gitlab.com/dunn.dev/tankard && cd tankard
+   for s in "" .sha256 .bundle; do
+     curl -fLO "https://gitlab.com/api/v4/projects/89471377/packages/generic/tankard/$v/$f$s"
+   done
+   sha256sum -c $f.sha256
+   cosign verify-blob $f --bundle $f.bundle --insecure-ignore-tlog=true \
+     --key https://gitlab.com/dunn.dev/pipeline/-/raw/main/containers/estate.pub
+   sudo install -m 0755 $f /usr/bin/tankard
+   ```
+   Then install the units and create the directories. If node_exporter already has a textfile directory, use that one and a group that can write to it.
+   ```sh
    sudo install -m 0644 contrib/systemd/tankard@.service contrib/systemd/tankard.target /etc/systemd/system/
    sudo groupadd --system --force metrics
    sudo install -d -m 2775 -g metrics /var/lib/metrics

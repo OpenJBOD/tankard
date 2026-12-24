@@ -24,7 +24,8 @@ tankard_fan_target_percent{tank="shelf-a"} 42
 ## Requirements
 
 - Linux with systemd, and `smartmontools`.
-- Prometheus node_exporter started with `--collector.textfile.directory`.
+- Prometheus node_exporter with a textfile directory (`--collector.textfile.directory`). Debian's `prometheus-node-exporter` package has one set.
+- For the install steps, `git`, `curl`, `openssl` and [cosign](https://docs.sigstore.dev/cosign/system_config/installation/). On Debian 13: `sudo apt install git curl openssl cosign`.
 - For the released x86-64 binary, glibc 2.39 or newer (Debian 13, Ubuntu 24.04, RHEL 10, current Fedora). To build from source, Rust 1.100 or newer.
 - A board with one of these firmwares:
 
@@ -40,6 +41,8 @@ On Unraid, use the [Unraid plugin](https://github.com/pcs3rd/unraid-openjbod-sta
 
 ## Install
 
+Run all the steps in one shell: later ones use `$dir`, `$name` and the cloned directory.
+
 1. Download the binary, or build it with `cargo build --release`. Take the newest tag from the [releases page](https://gitlab.com/dunn.dev/tankard/-/releases), and `linux-arm64` on ARM.
    ```sh
    v=v0.1.0-rc.1 f=tankard-linux-amd64
@@ -52,15 +55,16 @@ On Unraid, use the [Unraid plugin](https://github.com/pcs3rd/unraid-openjbod-sta
      --key https://gitlab.com/dunn.dev/pipeline/-/raw/main/containers/estate.pub
    sudo install -m 0755 $f /usr/bin/tankard
    ```
-   Then install the units and create the directories. If node_exporter already has a textfile directory, use that one and a group that can write to it.
+   Then install the units and create the directories. Set `dir` to node_exporter's textfile directory; Debian's package uses `/var/lib/prometheus/node-exporter`. This gives the directory to the group `metrics`. If another group already writes there, skip the two `metrics` lines and name that group in step 4 instead.
    ```sh
+   dir=/var/lib/metrics
    sudo install -m 0644 contrib/systemd/tankard@.service contrib/systemd/tankard.target /etc/systemd/system/
    sudo groupadd --system --force metrics
-   sudo install -d -m 2775 -g metrics /var/lib/metrics
+   sudo install -d -m 2775 -g metrics $dir
    sudo install -d /etc/tankard
    sudo install -d -m 0700 /etc/credstore
    ```
-2. For each board, pick a name and edit its config: the board address and key pin, the metrics directory, and the drives in this shelf. The example drive pattern also matches the host's own disks.
+2. For each board, pick a name and edit its config: the board address and key pin, the metrics directory (the value of `$dir`), and the drives in this shelf. The example drive pattern also matches the host's own disks.
    ```sh
    name=shelf-a
    sudo install -m 0644 contrib/tankard.example.toml /etc/tankard/$name.toml
@@ -81,9 +85,12 @@ On Unraid, use the [Unraid plugin](https://github.com/pcs3rd/unraid-openjbod-sta
 5. Start it, wait about ten seconds, and look at the result.
    ```sh
    sudo systemctl enable --now tankard.target tankard@$name
-   cat /var/lib/metrics/tankard-$name.prom
+   cat $dir/tankard-$name.prom
+   curl -s http://localhost:9100/metrics | grep ^tankard_up
    ```
-   `tankard_up` and every `tankard_drive_read_ok` should be 1. If not, `journalctl -u tankard@$name` says why.
+   `tankard_up` and every `tankard_drive_read_ok` should be 1. If not, `sudo journalctl -u tankard@$name` says why. If only the `curl` prints nothing, node_exporter reads another directory.
+
+After a change to the config, repeat step 4, then `sudo systemctl daemon-reload` and `sudo systemctl restart tankard@$name`.
 
 ## Commands
 

@@ -45,7 +45,7 @@ Run all the steps in one shell: later ones use `$name` and the cloned directory.
 
 1. Download the binary, or build it with `cargo build --release`. Take the newest tag from the [releases page](https://gitlab.com/dunn.dev/tankard/-/releases), and `linux-arm64` on ARM.
    ```sh
-   v=v0.1.0-rc.1 f=tankard-linux-amd64
+   v=v0.1.0-rc.2 f=tankard-linux-amd64
    git clone --branch $v https://gitlab.com/dunn.dev/tankard && cd tankard
    for s in "" .sha256 .bundle; do
      curl -fLO "https://gitlab.com/api/v4/projects/89471377/packages/generic/tankard/$v/$f$s"

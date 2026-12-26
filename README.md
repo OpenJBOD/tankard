@@ -6,12 +6,12 @@
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 ![built with GitLab](https://img.shields.io/badge/built_with-GitLab-fc6d26?logo=gitlab)
 
-A Linux daemon and CLI for [OpenJBOD](https://github.com/OpenJBOD) boards running the [Tank](https://github.com/OpenJBOD/tank) firmware. It reads the board and the shelf's drives, writes Prometheus metrics, works out the fan speed the drives need, and powers the shelf off only when a check you supply passes. One Rust binary, one systemd instance per board.
+A Linux daemon and CLI for [OpenJBOD](https://github.com/OpenJBOD) boards running the [Tank](https://github.com/OpenJBOD/tank) firmware. It reads the board and the shelf's drives, serves Prometheus metrics, works out the fan speed the drives need, and powers the shelf off only when a check you supply passes. One Rust binary, one systemd instance per board.
 
 ```console
 $ tankard --tank shelf-a status
 tank shelf-a: power on fan 40% 1200 rpm uptime 3601s
-$ grep -v '^#' /var/lib/metrics/tankard-shelf-a.prom
+$ curl -s http://127.0.0.1:10070/metrics | grep -v '^#'
 tankard_up{tank="shelf-a"} 1
 openjbod_fan_rpm{tank="shelf-a"} 1200
 tankard_drive_temp_celsius{tank="shelf-a",device="ata-D1"} 36
@@ -24,7 +24,7 @@ tankard_fan_target_percent{tank="shelf-a"} 42
 ## Requirements
 
 - Linux with systemd, and `smartmontools`.
-- Prometheus node_exporter with a textfile directory (`--collector.textfile.directory`). Debian's `prometheus-node-exporter` package has one set.
+- Prometheus on the same host, to scrape a loopback port. If you already run node_exporter, a [textfile](#textfile-instead-of-a-port) works too.
 - For the install steps, `git`, `curl`, `openssl` and [cosign](https://docs.sigstore.dev/cosign/system_config/installation/). On Debian 13: `sudo apt install git curl openssl cosign`.
 - For the released x86-64 binary, glibc 2.39 or newer (Debian 13, Ubuntu 24.04, RHEL 10, current Fedora). To build from source, Rust 1.100 or newer.
 - A board with one of these firmwares:
@@ -41,7 +41,9 @@ On Unraid, use the [Unraid plugin](https://github.com/pcs3rd/unraid-openjbod-sta
 
 ## Install
 
-Run all the steps in one shell: later ones use `$dir`, `$name` and the cloned directory.
+Run all the steps in one shell: later ones use `$name` and the cloned directory.
+
+`metrics.listen` is newer than v0.1.0-rc.1. Until the next release, clone `main` and build it, instead of the download in step 1.
 
 1. Download the binary, or build it with `cargo build --release`. Take the newest tag from the [releases page](https://gitlab.com/dunn.dev/tankard/-/releases), and `linux-arm64` on ARM.
    ```sh
@@ -55,16 +57,13 @@ Run all the steps in one shell: later ones use `$dir`, `$name` and the cloned di
      --key https://gitlab.com/dunn.dev/pipeline/-/raw/main/containers/estate.pub
    sudo install -m 0755 $f /usr/bin/tankard
    ```
-   Then install the units and create the directories. Set `dir` to node_exporter's textfile directory; Debian's package uses `/var/lib/prometheus/node-exporter`. This gives the directory to the group `metrics`. If another group already writes there, skip the two `metrics` lines and name that group in step 4 instead.
+   Then install the units and create the directories.
    ```sh
-   dir=/var/lib/metrics
    sudo install -m 0644 contrib/systemd/tankard@.service contrib/systemd/tankard.target /etc/systemd/system/
-   sudo groupadd --system --force metrics
-   sudo install -d -m 2775 -g metrics $dir
    sudo install -d /etc/tankard
    sudo install -d -m 0700 /etc/credstore
    ```
-2. For each board, pick a name and edit its config: the board address and key pin, the metrics directory (the value of `$dir`), and the drives in this shelf. The example drive pattern also matches the host's own disks.
+2. For each board, pick a name and edit its config: the board address and key pin, the drives in this shelf, and the metrics port. Each board needs its own port: 10070 for the first, 10071 for the second, and so on. The example drive pattern also matches the host's own disks.
    ```sh
    name=shelf-a
    sudo install -m 0644 contrib/tankard.example.toml /etc/tankard/$name.toml
@@ -79,18 +78,47 @@ Run all the steps in one shell: later ones use `$dir`, `$name` and the cloned di
    ```sh
    tankard --tank $name check-config
    sudo install -d /etc/systemd/system/tankard@$name.service.d
-   { tankard --tank $name check-config --dropin; echo SupplementaryGroups=metrics; } |
+   tankard --tank $name check-config --dropin |
      sudo tee /etc/systemd/system/tankard@$name.service.d/host.conf
    ```
 5. Start it, wait about ten seconds, and look at the result.
    ```sh
    sudo systemctl enable --now tankard.target tankard@$name
-   cat $dir/tankard-$name.prom
-   curl -s http://localhost:9100/metrics | grep ^tankard_up
+   curl -s http://127.0.0.1:10070/metrics
    ```
-   `tankard_up` and every `tankard_drive_read_ok` should be 1. If not, `sudo journalctl -u tankard@$name` says why. If only the `curl` prints nothing, node_exporter reads another directory.
+   `tankard_up` and every `tankard_drive_read_ok` should be 1. If not, `sudo journalctl -u tankard@$name` says why.
+6. Add the job to `prometheus.yml`, with one target per board, and reload Prometheus. The [alert rules](contrib/alerts.yml) use this job name.
+   ```yaml
+   scrape_configs:
+     - job_name: tankard
+       static_configs:
+         - targets: ["127.0.0.1:10070"]
+   ```
+
+Any local user can read the port. The metrics hold no token, password or key, but drive names include serial numbers. An address that is not loopback is refused unless you set `metrics.listen_beyond_loopback = true`; the port has no login and no TLS.
 
 After a change to the config, repeat step 4, then `sudo systemctl daemon-reload` and `sudo systemctl restart tankard@$name`.
+
+### Textfile instead of a port
+
+If node_exporter already runs with a textfile directory (`--collector.textfile.directory`), tankard can write `tankard-<name>.prom` there. Debian's `prometheus-node-exporter` package uses `/var/lib/prometheus/node-exporter`.
+
+1. Let a group write to the directory. If another group already does, use that one below instead of `metrics`.
+   ```sh
+   dir=/var/lib/metrics
+   sudo groupadd --system --force metrics
+   sudo install -d -m 2775 -g metrics $dir
+   ```
+2. In the config, replace `listen` with `dir`, set to that directory. Both together also work.
+3. In step 4 above, add the group to the drop-in:
+   ```sh
+   { tankard --tank $name check-config --dropin; echo SupplementaryGroups=metrics; } |
+     sudo tee /etc/systemd/system/tankard@$name.service.d/host.conf
+   ```
+4. Skip the `curl` in step 5 and all of step 6. Check that node_exporter serves the file. If this prints nothing, it reads another directory.
+   ```sh
+   curl -s http://localhost:9100/metrics | grep ^tankard_up
+   ```
 
 ## Commands
 
@@ -114,7 +142,7 @@ Exit codes: 0 ok, 1 error (also a token rejected during `wait`), 2 usage, 3 powe
 
 ## More
 
-- [contrib/alerts.yml](contrib/alerts.yml): Prometheus rules for a board that does not answer, a stopped daemon, a stopped or faulty fan, and an unreadable fan controller or drive.
+- [contrib/alerts.yml](contrib/alerts.yml): Prometheus rules for a board that does not answer, a stopped daemon or failed scrape, a stopped or faulty fan, and an unreadable fan controller or drive.
 - [contrib/alerts-absent.yml](contrib/alerts-absent.yml): a rule for a board that never reported. Copy it once per board and set the name.
 - [contrib/tankard.example.toml](contrib/tankard.example.toml): every config key.
 - [DESIGN.md](DESIGN.md): architecture and decisions.

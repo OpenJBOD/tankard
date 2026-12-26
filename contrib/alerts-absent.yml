@@ -1,6 +1,7 @@
-# TankardDown and TankardStale need a series to look at, so they stay silent if
-# the first install never writes a file. Copy this rule once per board and set
-# its name in both places.
+# TankardDown and TankardStale need a series to look at, so they stay silent for
+# a board that never reported. TankardScrapeFailed covers that only for a target
+# that is in the Prometheus config. Copy this rule once per board and set its
+# name in both places.
 groups:
   - name: tankard-absent
     rules:

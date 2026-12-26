@@ -2,7 +2,7 @@
 //! unknown keys are errors.
 
 use serde::Deserialize;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Deserialize)]
@@ -11,6 +11,7 @@ pub struct Config {
     pub tank: TankSection,
     #[serde(default)]
     pub tls: TlsSection,
+    #[serde(default)]
     pub metrics: MetricsSection,
     #[serde(default)]
     pub power: PowerSection,
@@ -74,10 +75,33 @@ impl TlsSection {
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// At least one of `listen` and `dir` is set.
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MetricsSection {
-    pub dir: PathBuf,
+    /// Serves `GET /metrics`, for example on `127.0.0.1:10070`.
+    pub listen: Option<SocketAddr>,
+    #[serde(default)]
+    pub listen_beyond_loopback: bool,
+    /// Textfile collector directory.
+    pub dir: Option<PathBuf>,
+}
+
+impl MetricsSection {
+    fn check(&self) -> Result<(), ConfigError> {
+        let e = match self.listen {
+            None if self.listen_beyond_loopback => {
+                "metrics.listen_beyond_loopback needs metrics.listen".into()
+            }
+            None if self.dir.is_none() => "set metrics.listen or metrics.dir, or both".into(),
+            Some(a) if !a.ip().is_loopback() && !self.listen_beyond_loopback => format!(
+                "metrics.listen {a} is not a loopback address; \
+                 that needs metrics.listen_beyond_loopback = true"
+            ),
+            _ => return Ok(()),
+        };
+        Err(ConfigError(e))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -167,6 +191,7 @@ impl Config {
 
     fn validate(&self) -> Result<(), ConfigError> {
         self.tls.check(&self.tank.url)?;
+        self.metrics.check()?;
         if let Some(g) = &self.power.off_guard {
             if g.is_empty() || g[0].is_empty() {
                 return Err(ConfigError(
@@ -231,10 +256,13 @@ impl Config {
                 self.smart.smartctl
             ));
         }
-        if !self.metrics.dir.is_dir() {
+        if let Some(dir) = self.metrics.dir.as_ref().filter(|d| !d.is_dir()) {
+            w.push(format!("metrics.dir {} is not a directory", dir.display()));
+        }
+        if let Some(a) = self.metrics.listen.filter(|a| !a.ip().is_loopback()) {
             w.push(format!(
-                "metrics.dir {} is not a directory",
-                self.metrics.dir.display()
+                "metrics.listen {a} is not loopback, so the systemd drop-in needs an \
+                 IPAddressAllow= line for the scraper's address"
             ));
         }
         for d in &self.smart.devices {
@@ -265,11 +293,17 @@ impl Config {
     }
 
     pub fn dropin(&self) -> String {
-        format!(
-            "[Service]\nIPAddressAllow={}\nReadWritePaths={}\n",
-            self.board_ip().map(|i| i.to_string()).unwrap_or_default(),
-            self.metrics.dir.display()
-        )
+        let mut s = format!(
+            "[Service]\nIPAddressAllow={}\n",
+            self.board_ip().map(|i| i.to_string()).unwrap_or_default()
+        );
+        if self.metrics.listen.is_some_and(|a| a.ip().is_loopback()) {
+            s.push_str("IPAddressAllow=localhost\n");
+        }
+        if let Some(dir) = &self.metrics.dir {
+            s.push_str(&format!("ReadWritePaths={}\n", dir.display()));
+        }
+        s
     }
 }
 
@@ -306,6 +340,79 @@ max_drop_percent = 5
             c.dropin(),
             "[Service]\nIPAddressAllow=192.0.2.10\nReadWritePaths=/var/lib/metrics\n"
         );
+    }
+
+    const DIR: &str = "dir = \"/var/lib/metrics\"\n";
+
+    /// GOOD with these lines as the whole [metrics] section.
+    fn metrics(lines: &str) -> String {
+        GOOD.replace(DIR, lines)
+    }
+
+    #[test]
+    fn dropin_follows_the_metrics_outputs() {
+        let dropin = |lines: &str| Config::parse(&metrics(lines)).unwrap().dropin();
+        let board = "[Service]\nIPAddressAllow=192.0.2.10\n";
+        let local = "IPAddressAllow=localhost\n";
+        let rw = "ReadWritePaths=/var/lib/metrics\n";
+        let v4 = "listen = \"127.0.0.1:10070\"\n";
+        let v6 = "listen = \"[::1]:10070\"\n";
+        let lan = "listen = \"192.0.2.20:10070\"\nlisten_beyond_loopback = true\n";
+        assert_eq!(dropin(DIR), format!("{board}{rw}"));
+        assert_eq!(dropin(v4), format!("{board}{local}"));
+        assert_eq!(dropin(v6), format!("{board}{local}"));
+        assert_eq!(dropin(&format!("{v4}{DIR}")), format!("{board}{local}{rw}"));
+        assert_eq!(dropin(lan), board);
+        assert_eq!(dropin(&format!("{lan}{DIR}")), format!("{board}{rw}"));
+    }
+
+    #[test]
+    fn metrics_need_an_output() {
+        for text in [
+            metrics(""),
+            GOOD.replace("[metrics]\n", "").replace(DIR, ""),
+        ] {
+            let e = err(&text);
+            assert!(
+                e.contains("metrics.listen") && e.contains("metrics.dir"),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn listen_beyond_loopback_needs_an_explicit_opt_in() {
+        for addr in ["0.0.0.0:1", "[::]:1", "192.0.2.20:1", "[2001:db8::1]:1"] {
+            let listen = format!("listen = \"{addr}\"\n");
+            let e = err(&metrics(&listen));
+            assert!(e.contains("metrics.listen_beyond_loopback"), "{addr}: {e}");
+            let c = Config::parse(&metrics(&format!(
+                "{listen}listen_beyond_loopback = true\n"
+            )));
+            assert!(
+                c.unwrap()
+                    .warnings()
+                    .iter()
+                    .any(|w| w.contains("IPAddressAllow=")),
+                "{addr}"
+            );
+        }
+        for addr in ["127.0.0.1:10070", "[::1]:10070"] {
+            let c = Config::parse(&metrics(&format!("listen = \"{addr}\"\n"))).unwrap();
+            assert!(c.metrics.dir.is_none());
+            assert!(!c.warnings().iter().any(|w| w.contains("metrics.")));
+        }
+    }
+
+    #[test]
+    fn the_opt_in_without_a_listener_is_an_error() {
+        let e = err(&metrics(&format!("{DIR}listen_beyond_loopback = true\n")));
+        assert!(e.contains("needs metrics.listen"), "{e}");
+    }
+
+    #[test]
+    fn listen_takes_no_host_name() {
+        assert!(err(&metrics("listen = \"localhost:10070\"\n")).contains("listen"));
     }
 
     #[test]
@@ -490,6 +597,11 @@ max_drop_percent = 5
         .unwrap();
         let c = Config::parse(&text).unwrap();
         assert!(c.power.off_guard.is_none(), "names a script we do not ship");
+        assert_eq!(
+            c.metrics.listen.map(|a| a.to_string()).as_deref(),
+            Some("127.0.0.1:10070")
+        );
+        assert!(c.metrics.dir.is_none());
     }
 
     #[test]

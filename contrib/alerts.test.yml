@@ -91,7 +91,41 @@ tests:
             exp_annotations:
               summary: the board cannot read its fan controller on shelf-a
 
-  - name: a board that never wrote a file alerts
+  - name: a failed scrape alerts, for this job only
+    interval: 1m
+    input_series:
+      - series: up{job="tankard", instance="127.0.0.1:10070"}
+        values: 1x4 0x15
+      - series: up{job="tankard", instance="127.0.0.1:10071"}
+        values: 1x20
+      - series: up{job="other", instance="127.0.0.1:9100"}
+        values: 0x20
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: TankardScrapeFailed
+      - eval_time: 11m
+        alertname: TankardScrapeFailed
+        exp_alerts:
+          - exp_labels: {severity: warning, job: tankard, instance: "127.0.0.1:10070"}
+            exp_annotations:
+              summary: Prometheus cannot scrape tankard at 127.0.0.1:10070
+
+  - name: a poll time that stops moving alerts
+    interval: 1m
+    input_series:
+      - series: tankard_last_poll_timestamp_seconds{tank="shelf-a"}
+        values: 0+60x5 300x15
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: TankardStale
+      - eval_time: 11m
+        alertname: TankardStale
+        exp_alerts:
+          - exp_labels: {severity: warning, tank: shelf-a}
+            exp_annotations:
+              summary: tankard for shelf-a has not polled the board for 5 minutes
+
+  - name: a board that never reported alerts
     interval: 1m
     input_series:
       - series: tankard_up{tank="shelf-b"}
@@ -104,7 +138,7 @@ tests:
             exp_annotations:
               summary: no tankard metrics for shelf-a
 
-  - name: a board that writes its file is not absent
+  - name: a board that reports is not absent
     interval: 1m
     input_series:
       - series: tankard_up{tank="shelf-a"}

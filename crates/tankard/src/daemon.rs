@@ -1,9 +1,10 @@
-//! The daemon: poll, textfile metrics, shadow fan loop. Holds a `Reader`, so it cannot write.
+//! The daemon: poll, metrics, shadow fan loop. Holds a `Reader`, so it cannot write.
 
 use crate::client::{self, DeviceInfo, Reader};
 use crate::config::Config;
 use crate::fan::{self, Controller, Params, interpolate};
 use crate::metrics::{self, FanShadow, Snapshot};
+use crate::serve::{self, Page};
 use crate::smart::{self, Poller, Reading};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,6 +29,7 @@ pub struct Daemon<'a> {
     name: &'a str,
     cfg: &'a Config,
     client: Reader,
+    page: Page,
     controller: Controller,
     intervals: Intervals,
     smart: Poller,
@@ -47,12 +49,12 @@ pub struct Daemon<'a> {
     failing: BTreeMap<&'static str, String>,
 }
 
-fn log(level: u8, msg: &str) {
+pub(crate) fn log(level: u8, msg: &str) {
     eprintln!("<{level}>tankard: {msg}");
 }
 
 /// True when `what` fails with an error not logged yet. A success clears it.
-fn news(
+pub(crate) fn news(
     failing: &mut BTreeMap<&'static str, String>,
     what: &'static str,
     error: Option<&str>,
@@ -85,6 +87,7 @@ impl<'a> Daemon<'a> {
             name,
             cfg,
             client,
+            page: Page::default(),
             controller,
             intervals,
             smart: Poller::new(cfg.smart.clone()),
@@ -229,7 +232,11 @@ impl<'a> Daemon<'a> {
                 reboots_seen: self.reboots_seen,
             },
         );
-        metrics::write(&self.cfg.metrics.dir, self.name, &body)
+        self.page.set(&body);
+        match &self.cfg.metrics.dir {
+            Some(dir) => metrics::write(dir, self.name, &body),
+            None => Ok(()),
+        }
     }
 
     /// Take over the smartctl round that ended. One asked for before a power off is dropped.
@@ -263,17 +270,21 @@ fn new_failures(before: &BTreeMap<String, String>, now: &BTreeMap<String, String
         .collect()
 }
 
-/// Never returns Ok. READY once `metrics.dir` takes a file, before the first poll;
+/// Never returns Ok. READY once `metrics.dir` takes a file and `metrics.listen` is
+/// bound, before the first poll;
 /// WATCHDOG at every poll, however long smartctl takes.
 pub fn run(name: &str, cfg: &Config, token: &str, intervals: Intervals) -> Result<(), String> {
     let client = Reader::new(&cfg.tank.url, token, &cfg.tls).map_err(|e| e.to_string())?;
     let mut d = Daemon::new(name, cfg, client, intervals)?;
-    metrics::probe(&cfg.metrics.dir, name).map_err(|e| {
-        format!(
-            "cannot write to metrics.dir {}: {e}",
-            cfg.metrics.dir.display()
-        )
-    })?;
+    if let Some(dir) = &cfg.metrics.dir {
+        metrics::probe(dir, name)
+            .map_err(|e| format!("cannot write to metrics.dir {}: {e}", dir.display()))?;
+    }
+    if let Some(addr) = cfg.metrics.listen {
+        let bound = serve::start(addr, d.page.clone())
+            .map_err(|e| format!("cannot listen on metrics.listen {addr}: {e}"))?;
+        log(6, &format!("metrics on http://{bound}/metrics"));
+    }
     let _ = crate::notify::notify("READY=1");
     let mut beat = || {
         let _ = crate::notify::notify("WATCHDOG=1");

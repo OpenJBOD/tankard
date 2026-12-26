@@ -7,11 +7,19 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "tankard cannot reach the board for {{ $labels.tank }}"
+      # Only with metrics.listen: the daemon is stopped, or its port is wrong.
+      - alert: TankardScrapeFailed
+        expr: up{job="tankard"} == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Prometheus cannot scrape tankard at {{ $labels.instance }}"
+      # With metrics.dir this is how a stopped daemon shows: its file stays behind.
       - alert: TankardStale
         expr: time() - tankard_last_poll_timestamp_seconds > 300
         labels: {severity: warning}
         annotations:
-          summary: "tankard for {{ $labels.tank }} stopped writing its textfile"
+          summary: "tankard for {{ $labels.tank }} has not polled the board for 5 minutes"
       # The board reports a stopped fan as a fault with no tach signal, the same
       # as a fan with no tach wired. Only a fan whose tach was seen in the last
       # 7 days counts as stopped. Firmware without tach_valid alerts on any fault.

@@ -1,11 +1,11 @@
-//! The textfile output is pinned to a golden file.
+//! The metrics text is pinned to a golden file.
 
 use tankard::client::{DeviceInfo, Status};
 use tankard::metrics::{FanShadow, Snapshot, render};
 use tankard::smart::Reading;
 
 #[test]
-fn textfile_matches_golden() {
+fn metrics_match_golden() {
     let status: Status = serde_json::from_str(
         r#"{"uptime": 90000, "temperature": {"valid": true, "active_source": "onboard"},
             "fan": {"valid": true, "rpm": 1200, "speed_percent": 40, "fault": false},

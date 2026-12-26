@@ -1,6 +1,6 @@
-//! Prometheus textfile output, one file per instance, label `tank="<name>"`
-//! on every series. Writes are atomic: a temp file in the same directory,
-//! synced, then renamed over the target.
+//! The Prometheus text, label `tank="<name>"` on every series, and the textfile
+//! output, one file per instance. Writes are atomic: a temp file in the same
+//! directory, synced, then renamed over the target.
 
 use crate::client::{DeviceInfo, Status};
 use crate::smart::Reading;
@@ -64,7 +64,7 @@ fn dev(d: &str) -> String {
     format!(",device=\"{}\"", esc(d))
 }
 
-/// Render the textfile body. `now` is unix seconds.
+/// Render the metrics text. `now` is unix seconds.
 pub fn render(tank: &str, now: u64, snap: &Snapshot) -> String {
     let mut o = Out {
         tank,

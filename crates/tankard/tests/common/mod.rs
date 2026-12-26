@@ -2,6 +2,8 @@
 //! Everything lives under a per-rig temp dir, so rigs never share state.
 #![allow(dead_code)]
 
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -158,6 +160,50 @@ impl Rig {
             .unwrap()
     }
 
+    /// Replace the `dir` line of [metrics] with these lines.
+    pub fn set_metrics(&self, lines: &str) {
+        let text = std::fs::read_to_string(&self.cfg).unwrap();
+        let dir = format!("dir = \"{}\"\n", self.prom.display());
+        assert!(text.contains(&dir));
+        std::fs::write(&self.cfg, text.replace(&dir, lines)).unwrap();
+    }
+
+    /// Start the daemon with `metrics.listen` on a free loopback port and `more`
+    /// in [metrics]; its log goes to `daemon.log`.
+    pub fn spawn_listening(&self, more: &str) -> (Running, SocketAddr) {
+        self.set_metrics(&format!("listen = \"127.0.0.1:0\"\n{more}"));
+        let d = Running(
+            self.command(&["run"])
+                .stderr(self.log_file())
+                .spawn()
+                .unwrap(),
+        );
+        (d, self.listen_addr())
+    }
+
+    pub fn log_file(&self) -> std::fs::File {
+        std::fs::File::create(self.dir.join("daemon.log")).unwrap()
+    }
+
+    pub fn daemon_log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("daemon.log")).unwrap()
+    }
+
+    /// The address the daemon logged.
+    pub fn listen_addr(&self) -> SocketAddr {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let log = self.daemon_log();
+            if let Some((_, rest)) = log.split_once("metrics on http://")
+                && let Some((addr, _)) = rest.split_once("/metrics\n")
+            {
+                return addr.parse().unwrap();
+            }
+            assert!(Instant::now() < end, "no listener: {log}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     pub fn prom_file(&self) -> PathBuf {
         self.prom.join(format!("tankard-{}.prom", self.name))
     }
@@ -191,6 +237,42 @@ pub fn series(text: &str, name: &str) -> Option<String> {
         .find(|l| l.starts_with(&format!("{name}{{")))
         .and_then(|l| l.rsplit_once(' '))
         .map(|(_, v)| v.to_owned())
+}
+
+/// Send one request; return the response head and body.
+pub fn http(addr: SocketAddr, method: &str, path: &str) -> (String, String) {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    s.write_all(format!("{method} {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+        .unwrap();
+    let mut text = String::new();
+    s.read_to_string(&mut text).unwrap();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap();
+    (head.to_owned(), body.to_owned())
+}
+
+/// Scrape until the first poll has ended.
+pub fn scrape(addr: SocketAddr) -> (String, String) {
+    let end = Instant::now() + Duration::from_secs(15);
+    loop {
+        let (head, body) = http(addr, "GET", "/metrics");
+        if head.starts_with("HTTP/1.1 200 OK\r\n") {
+            return (head, body);
+        }
+        assert!(Instant::now() < end, "{head}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Stops the daemon also when a test fails: one left running holds cargo's
+/// output pipe open.
+pub struct Running(pub Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 pub fn kill(mut c: Child) {

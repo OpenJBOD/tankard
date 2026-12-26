@@ -1,6 +1,10 @@
 # Changelog
 
 ## Unreleased
+- feat: `metrics.listen` serves `GET /metrics` for Prometheus, for example on `127.0.0.1:10070`. `metrics.dir` is now optional; set one of them or both. An address that is not loopback needs `metrics.listen_beyond_loopback = true`.
+- `check-config --dropin` allows `localhost` when the listener is on loopback, and prints `ReadWritePaths=` only when `metrics.dir` is set. Run it again after a change to `[metrics]`.
+- The example config and the README install steps use the listener. The textfile directory is the documented alternative.
+- `contrib/alerts.yml`: `TankardScrapeFailed` for a failed scrape of the job `tankard`, and wording that fits both outputs.
 - docs: the README install steps, corrected after a first install on a clean Debian 13 machine. They name `git` and `cosign`, set node_exporter's textfile directory in one place, check that node_exporter serves the metrics, use `sudo journalctl`, and say how to apply a config change.
 
 ## 0.1.0-rc.1 - 2026-12-22

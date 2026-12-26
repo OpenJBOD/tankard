@@ -1,6 +1,6 @@
 # /etc/tankard/<name>.toml: one file per Tank board. Required: tank.url,
-# metrics.dir, smart.devices and every fan key. The rest shows its default.
-# An unknown key is an error.
+# metrics.listen or metrics.dir, smart.devices and every fan key. The rest
+# shows its default. An unknown key is an error.
 
 [tank]
 # An IP literal: systemd's IPAddressAllow= takes addresses, not names.
@@ -16,8 +16,11 @@ pin_sha256 = "sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 # insecure_http = false         # plain http:// is rejected unless this is true; it takes no pin
 
 [metrics]
-# Textfile collector directory; the file is tankard-<name>.prom.
-dir = "/var/lib/metrics"
+# Serves GET /metrics here. An IP address and a port; each board needs its own port.
+listen = "127.0.0.1:10070"
+# listen_beyond_loopback = false   # any other address than loopback is rejected unless this is true
+# node_exporter textfile directory, instead of listen or as well; the file is tankard-<name>.prom.
+# dir = "/var/lib/metrics"
 
 [power]
 # argv, no shell; argv[0] must be an absolute path. `power off` runs it first, and only

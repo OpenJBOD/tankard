@@ -10,4 +10,5 @@ pub mod metrics;
 pub mod notify;
 pub mod pin;
 pub mod proc;
+pub mod serve;
 pub mod smart;

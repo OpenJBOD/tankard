@@ -106,6 +106,21 @@ fn check_config_warns_about_a_missing_metrics_dir() {
 }
 
 #[test]
+fn check_config_refuses_a_listener_beyond_loopback_without_the_opt_in() {
+    let listen = "listen = \"0.0.0.0:10070\"";
+    let r = Rig::new("a", "tok-a");
+    r.set_metrics(&format!("{listen}\n"));
+    let (code, _, err) = r.run(&["check-config"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("metrics.listen_beyond_loopback"), "{err}");
+    let e = check_config(
+        "[metrics]",
+        &format!("[metrics]\n{listen}\nlisten_beyond_loopback = true"),
+    );
+    assert!(e.contains("IPAddressAllow= line for the scraper"), "{e}");
+}
+
+#[test]
 fn check_config_warns_about_an_unmatched_glob() {
     let e = check_config("/ata-*", "/nvme-*");
     assert!(

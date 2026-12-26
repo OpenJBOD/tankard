@@ -3,7 +3,7 @@ just = "1.60.0"
 node = "26"
 # For promtool, which tests contrib/alerts.yml.
 "aqua:prometheus/prometheus" = "3.17.0"
-"npm:@redocly/cli" = "2.98.0"
+"npm:@redocly/cli" = "2.99.0"
 # Schemathesis: property-based response-contract tester; mise's pipx backend
 # resolves through uv, the estate's Python installer.
 "pipx:schemathesis" = "4.36.5"

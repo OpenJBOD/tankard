@@ -1,5 +1,5 @@
 [toolchain]
-channel = "1.100.1"
+channel = "1.101.0"
 components = ["rustfmt", "clippy"]
 # Every release cross-compile target must be listed here, or rustup
 # installs the pinned toolchain without it.

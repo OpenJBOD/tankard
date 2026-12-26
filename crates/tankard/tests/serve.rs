@@ -90,6 +90,24 @@ fn an_oversized_or_broken_request_drops_that_connection_only() {
     drop(d);
 }
 
+#[test]
+fn an_endless_request_head_is_cut_off_at_the_cap() {
+    let r = rig();
+    let (d, addr) = r.spawn_listening("");
+    scrape(addr);
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    let start = Instant::now();
+    let mut sent = 0;
+    while start.elapsed() < Duration::from_secs(5) && s.write_all(&[b'a'; 4096]).is_ok() {
+        sent += 4096;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let took = start.elapsed();
+    drop(d);
+    assert!(took < Duration::from_secs(1), "{sent} bytes in {took:?}");
+}
+
 /// Sends a byte every 200 ms, until the server drops it or 8 s are over.
 fn dribble(addr: SocketAddr) -> std::thread::JoinHandle<Duration> {
     let mut s = TcpStream::connect(addr).unwrap();

@@ -43,8 +43,6 @@ On Unraid, use the [Unraid plugin](https://github.com/pcs3rd/unraid-openjbod-sta
 
 Run all the steps in one shell: later ones use `$name` and the cloned directory.
 
-`metrics.listen` is newer than v0.1.0-rc.1. Until the next release, clone `main` and build it, instead of the download in step 1.
-
 1. Download the binary, or build it with `cargo build --release`. Take the newest tag from the [releases page](https://gitlab.com/dunn.dev/tankard/-/releases), and `linux-arm64` on ARM.
    ```sh
    v=v0.1.0-rc.1 f=tankard-linux-amd64
@@ -95,7 +93,7 @@ Run all the steps in one shell: later ones use `$name` and the cloned directory.
          - targets: ["127.0.0.1:10070"]
    ```
 
-Any local user can read the port. The metrics hold no token, password or key, but drive names include serial numbers. An address that is not loopback is refused unless you set `metrics.listen_beyond_loopback = true`; the port has no login and no TLS.
+Any local user can read the port. The metrics hold no token, password or key, but drive names include serial numbers. An address that is not loopback is refused unless you set `metrics.listen_beyond_loopback = true`; the port has no login and no TLS. The systemd unit then still blocks every scraper until you add an `IPAddressAllow=` line for its address to the drop-in, `localhost` included.
 
 After a change to the config, repeat step 4, then `sudo systemctl daemon-reload` and `sudo systemctl restart tankard@$name`.
 

@@ -262,7 +262,7 @@ impl Config {
         if let Some(a) = self.metrics.listen.filter(|a| !a.ip().is_loopback()) {
             w.push(format!(
                 "metrics.listen {a} is not loopback, so the systemd drop-in needs an \
-                 IPAddressAllow= line for the scraper's address"
+                 IPAddressAllow= line for each scraper's address, localhost included"
             ));
         }
         for d in &self.smart.devices {

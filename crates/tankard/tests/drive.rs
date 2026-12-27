@@ -2,7 +2,7 @@
 #![cfg(unix)]
 
 mod common;
-use common::{Rig, kill, logged, series};
+use common::{Rig, kill, logged, scrape, series};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tank_mock::Admin;
@@ -157,6 +157,19 @@ fn the_binary_drives_when_configured() {
     let t = r.wait_prom(15, |t| t.contains("tankard_fan_target_percent"));
     kill(d);
     assert_eq!(driving(&t).as_deref(), Some("1"), "{t}");
+    assert_eq!(sets(&r), [42]);
+}
+
+#[test]
+fn the_listener_serves_the_drive_metrics() {
+    let r = capable();
+    set_mode(&r, "drive");
+    let (d, addr) = r.spawn_listening("");
+    let (_, t) = scrape(addr);
+    drop(d);
+    assert!(mode(&t, "drive"), "{t}");
+    assert_eq!(driving(&t).as_deref(), Some("1"), "{t}");
+    assert_eq!(held(&t).as_deref(), Some("0"), "{t}");
     assert_eq!(sets(&r), [42]);
 }
 

@@ -1,4 +1,4 @@
-//! Shadow fan controller: pure functions, no I/O. Any unknown input gives 100.
+//! Fan controller: pure functions, no I/O. Any unknown input gives 100.
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Curve(Vec<(f64, f64)>);

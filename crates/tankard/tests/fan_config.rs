@@ -4,8 +4,13 @@
 mod common;
 use common::Rig;
 use serde_json::{Map, Value, json};
+use std::io::{BufReader, Cursor, Read};
+use std::process::Stdio;
 use tank_mock::{AfterPost, Options};
 use tankard::board_fan::BoardFan;
+use tankard::cli::{Consent, fan_apply};
+use tankard::client::Client;
+use tankard::config::Config;
 
 const CURVE: &str =
     "fan_curve = [[25.0, 30.0], [35.0, 40.0], [40.0, 55.0], [45.0, 75.0], [50.0, 100.0]]";
@@ -70,7 +75,7 @@ fn apply_writes_the_difference_and_reads_it_back() {
         r.mock
             .set_env("field_from_newer_firmware", Some(json!({"x": [1, 2]})));
         let before = r.mock.environment();
-        let (code, out, err) = r.run(&["fan", "apply"]);
+        let (code, out, err) = r.run(&["fan", "apply", "--yes"]);
         assert_eq!(code, 0, "{out}{err}");
         assert_eq!(err, "");
 
@@ -93,13 +98,13 @@ fn apply_writes_the_difference_and_reads_it_back() {
             "{out}"
         );
         assert!(
-            out.contains("fan 40% now, about 37% within seconds"),
+            out.contains("the fan will slow down from 40% to about 37%"),
             "{out}"
         );
         assert!(out.contains("applied and read back"), "{out}");
         assert!(out.contains("1200 rpm, calibrated top 1490 rpm"), "{out}");
 
-        let (code, out, _) = r.run(&["fan", "apply"]);
+        let (code, out, _) = r.run(&["fan", "apply", "--yes"]);
         assert_eq!(code, 0);
         assert!(out.contains("nothing sent"), "{out}");
         assert_eq!(r.run(&["fan", "diff"]).0, 0);
@@ -113,7 +118,7 @@ fn the_printed_old_values_undo_the_change() {
     let r = rig(&lines);
     r.mock.set_header_temp(Some(33.0));
     let before = r.mock.environment();
-    let (code, out, err) = r.run(&["fan", "apply"]);
+    let (code, out, err) = r.run(&["fan", "apply", "--yes"]);
     assert_eq!(code, 0, "{err}");
     let table: String = out
         .lines()
@@ -127,7 +132,7 @@ fn the_printed_old_values_undo_the_change() {
     assert_eq!(old.fan_hysteresis_percent, Some(5));
     let text = std::fs::read_to_string(&r.cfg).unwrap();
     std::fs::write(&r.cfg, text.replace(&lines, &table)).unwrap();
-    let (code, _, err) = r.run(&["fan", "apply"]);
+    let (code, _, err) = r.run(&["fan", "apply", "--yes"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(r.mock.environment(), before);
 }
@@ -135,7 +140,7 @@ fn the_printed_old_values_undo_the_change() {
 #[test]
 fn an_old_value_the_config_rejects_is_printed_as_a_comment() {
     let r = rig("fan_external_timeout_s = 60\nfan_hysteresis_percent = 6");
-    let (code, out, _) = r.run(&["fan", "apply"]);
+    let (code, out, _) = r.run(&["fan", "apply", "--yes"]);
     assert_eq!(code, 0);
     assert!(out.contains("\n# fan_external_timeout_s = 0 "), "{out}");
     assert!(out.contains("\nfan_hysteresis_percent = 5\n"), "{out}");
@@ -145,7 +150,7 @@ fn an_old_value_the_config_rejects_is_printed_as_a_comment() {
 /// gives them as warnings.
 fn refuses(r: &Rig, says: &[&str]) {
     let before = r.mock.environment();
-    let (code, out, err) = r.run(&["fan", "apply"]);
+    let (code, out, err) = r.run(&["fan", "apply", "--yes"]);
     assert_eq!(code, 3, "{says:?}: {out}{err}");
     assert_eq!(posts(r).len(), 0, "{says:?}");
     assert_eq!(r.mock.environment(), before);
@@ -153,6 +158,10 @@ fn refuses(r: &Rig, says: &[&str]) {
     for s in says {
         assert!(err.contains(s), "{s}: {err}");
     }
+    // The same without --yes: refused before any question.
+    let (code, _, unasked) = r.run(&["fan", "apply"]);
+    assert_eq!((code, unasked), (3, err));
+    assert_eq!(posts(r).len(), 0, "{says:?}");
     let (code, _, warned) = r.run(&["fan", "diff"]);
     assert_eq!(code, 5, "{warned}");
     assert_eq!(posts(r).len(), 0);
@@ -225,7 +234,7 @@ fn refuses_a_curve_below_the_boards_limits() {
     ] {
         let r = rig("fan_update_interval_ms = 2000");
         r.mock.set_env(key, Some(json!(value)));
-        assert_eq!(r.run(&["fan", "apply"]).0, 0, "{key}");
+        assert_eq!(r.run(&["fan", "apply", "--yes"]).0, 0, "{key}");
     }
 }
 
@@ -252,7 +261,7 @@ fn refuses_while_a_calibration_may_run() {
     for state in ["done", "aborted", "error"] {
         let r = rig(CURVE);
         r.mock.set_calibration(state);
-        assert_eq!(r.run(&["fan", "apply"]).0, 0, "{state}");
+        assert_eq!(r.run(&["fan", "apply", "--yes"]).0, 0, "{state}");
     }
 }
 
@@ -288,7 +297,7 @@ fn refuses_all_when_the_firmware_lacks_a_declared_key() {
     assert!(out.contains(says), "{out}");
 
     let r = rig(&lines);
-    assert_eq!(r.run(&["fan", "apply"]).0, 0);
+    assert_eq!(r.run(&["fan", "apply", "--yes"]).0, 0);
     assert_eq!(r.mock.environment()["fan_external_timeout_s"], json!(60));
 }
 
@@ -322,7 +331,7 @@ fn a_failed_read_stops_before_the_write() {
     for (i, fail) in fails.iter().enumerate() {
         let r = rig(CURVE);
         fail(&r);
-        let (code, _, err) = r.run(&["fan", "apply"]);
+        let (code, _, err) = r.run(&["fan", "apply", "--yes"]);
         assert_eq!(code, 1, "{i}: {err}");
         assert_eq!(posts(&r).len(), 0, "{i}");
         // diff has no use for /api/fan.
@@ -336,7 +345,7 @@ fn another_writers_change_survives() {
     r.mock.change_before_post(map(json!({
         "fan_update_interval_ms": 3000, "field_from_newer_firmware": 7
     })));
-    let (code, out, err) = r.run(&["fan", "apply"]);
+    let (code, out, err) = r.run(&["fan", "apply", "--yes"]);
     assert_eq!(code, 0, "{err}");
     let env = r.mock.environment();
     assert_eq!(env["fan_update_interval_ms"], json!(3000));
@@ -355,7 +364,7 @@ fn another_writers_change_survives() {
 fn fails_after(change: impl Fn(&Rig), says: &str) {
     let r = rig(&format!("{CURVE}\nfan_update_interval_ms = 2000"));
     change(&r);
-    let (code, out, err) = r.run(&["fan", "apply"]);
+    let (code, out, err) = r.run(&["fan", "apply", "--yes"]);
     assert_eq!(code, 1, "{says}: {out}{err}");
     assert!(err.contains(says), "{says}: {err}");
     assert!(!out.contains("applied and read back"), "{out}");
@@ -421,7 +430,7 @@ fn a_calibration_lost_or_started_by_the_write_is_an_error() {
 fn a_lost_reply_is_settled_by_the_read_back() {
     let r = rig(CURVE);
     r.mock.set_lose_settings_reply(true);
-    let (code, out, err) = r.run(&["fan", "apply"]);
+    let (code, out, err) = r.run(&["fan", "apply", "--yes"]);
     assert_eq!(code, 0, "{err}");
     assert!(err.contains("reading the settings back"), "{err}");
     assert!(out.contains("applied and read back"), "{out}");
@@ -439,7 +448,7 @@ fn a_lost_reply_is_settled_by_the_read_back() {
 fn a_matching_board_is_fine_under_external_control() {
     let r = rig("fan_hysteresis_percent = 5");
     r.mock.set_external(true);
-    let (code, out, _) = r.run(&["fan", "apply"]);
+    let (code, out, _) = r.run(&["fan", "apply", "--yes"]);
     assert_eq!(code, 0);
     assert!(out.contains("nothing sent"), "{out}");
     let (code, _, err) = r.run(&["fan", "diff"]);
@@ -453,8 +462,8 @@ fn nothing_declared_contacts_no_board() {
     let empty = Rig::new("a", "tok-a");
     empty.declare("");
     for r in [Rig::new("a", "tok-a"), empty] {
-        for action in ["diff", "apply"] {
-            let (code, out, _) = r.run(&["fan", action]);
+        for args in [&["fan", "diff"][..], &["fan", "apply"]] {
+            let (code, out, _) = r.run(args);
             assert_eq!(code, 0);
             assert!(out.contains("nothing declared"), "{out}");
         }
@@ -475,7 +484,7 @@ fn an_absent_key_is_not_compared() {
 #[test]
 fn a_bad_table_is_a_config_error_and_usage_stays_2() {
     let r = rig("fan_hysteresis_percent = 51");
-    let (code, _, err) = r.run(&["fan", "apply"]);
+    let (code, _, err) = r.run(&["fan", "apply", "--yes"]);
     assert_eq!(code, 1);
     assert!(err.contains("tank.environment: fan_hysteresis"), "{err}");
     let r = rig("fan_min_drive_percent = 20");
@@ -483,5 +492,140 @@ fn a_bad_table_is_a_config_error_and_usage_stays_2() {
     assert_eq!(code, 1);
     assert!(err.contains("fan_min_drive_percent"), "{err}");
     assert!(r.mock.log().is_empty());
-    assert_eq!(r.run(&["fan", "apply", "--force"]).0, 2);
+    assert_eq!(r.run(&["fan", "apply", "--yes", "--force"]).0, 2);
+}
+
+/// The operator at the terminal: `then` happens while the question is open,
+/// before `types` arrives.
+struct Operator<'a> {
+    asked: bool,
+    then: &'a dyn Fn(),
+    types: Cursor<&'a [u8]>,
+}
+
+impl Read for Operator<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !std::mem::replace(&mut self.asked, true) {
+            (self.then)();
+        }
+        self.types.read(buf)
+    }
+}
+
+/// `fan apply` on a terminal: the result, and whether it asked.
+fn answer(r: &Rig, then: &dyn Fn(), types: &[u8]) -> (Result<u8, String>, bool) {
+    let cfg = Config::load(&r.cfg).unwrap();
+    let c = Client::new(&cfg.tank.url, &r.token, &cfg.tls).unwrap();
+    let mut operator = BufReader::new(Operator {
+        asked: false,
+        then,
+        types: Cursor::new(types),
+    });
+    let consent = Consent::Ask(&mut operator);
+    let code = fan_apply("a", &c, &cfg.tank.environment, consent);
+    (code, operator.get_ref().asked)
+}
+
+#[test]
+fn only_a_typed_yes_writes() {
+    for no in ["", "\n", "y\n", "no\n", "YES\n", "yes please\n", "\nyes\n"] {
+        let r = rig(CURVE);
+        assert_eq!(answer(&r, &|| {}, no.as_bytes()), (Ok(3), true), "{no:?}");
+        assert_eq!(posts(&r).len(), 0, "{no:?}");
+    }
+    let r = rig(CURVE);
+    assert_eq!(answer(&r, &|| {}, b"\xff\n"), (Ok(3), true));
+    assert_eq!(posts(&r).len(), 0);
+    assert_eq!(answer(&r, &|| {}, b"yes\n"), (Ok(0), true));
+    assert_eq!(posts(&r).len(), 1);
+}
+
+#[test]
+fn a_matching_or_refused_board_is_not_asked_about() {
+    let r = rig("fan_hysteresis_percent = 5");
+    assert_eq!(answer(&r, &|| {}, b"yes\n"), (Ok(0), false));
+    assert_eq!(posts(&r).len(), 0);
+    let (code, out, err) = r.run(&["fan", "apply"]);
+    assert_eq!((code, err.as_str()), (0, ""), "{out}");
+
+    let r = rig(CURVE);
+    r.mock.set_external(true);
+    assert_eq!(answer(&r, &|| {}, b"yes\n"), (Ok(3), false));
+    assert_eq!(posts(&r).len(), 0);
+}
+
+#[test]
+fn without_a_terminal_it_does_not_wait_and_wants_yes() {
+    let r = rig(CURVE);
+    // The write end stays open and holds a yes: neither read nor waited for.
+    let (stdin, mut keep) = std::io::pipe().unwrap();
+    std::io::Write::write_all(&mut keep, b"yes\n").unwrap();
+    let o = r
+        .command(&["fan", "apply"])
+        .stdin(Stdio::from(stdin))
+        .output()
+        .unwrap();
+    let err = String::from_utf8(o.stderr).unwrap();
+    assert_eq!(o.status.code(), Some(3), "{err}");
+    assert!(err.contains("use --yes"), "{err}");
+    assert_eq!(posts(&r).len(), 0);
+    drop(keep);
+    assert_eq!(r.run(&["fan", "apply", "--yes"]).0, 0);
+    assert_eq!(posts(&r).len(), 1);
+}
+
+#[test]
+fn it_says_what_the_fan_will_do() {
+    let clear = "within about a second and with no ramp. Keep clear of the fans.";
+    for (temp, says) in [
+        (45.0, "speed up from 40% to about 75%"),
+        (35.7, "speed up from 40% to about 42%"),
+        (35.3, "stay about the same, 40% now and about 41% after"),
+        (35.0, "stay about the same, 40% now and about 40% after"),
+        (34.0, "stay about the same, 40% now and about 39% after"),
+        (33.0, "slow down from 40% to about 38%"),
+    ] {
+        let r = rig(CURVE);
+        r.mock.set_board_temp(temp);
+        let (code, out, _) = r.run(&["fan", "apply"]);
+        assert_eq!(code, 3);
+        assert!(out.contains(says), "{says}: {out}");
+        assert_eq!(out.contains(clear), says.starts_with("speed"), "{out}");
+        assert_eq!(posts(&r).len(), 0);
+    }
+}
+
+#[test]
+fn a_board_that_changes_while_the_question_is_open_is_not_written() {
+    type Change = fn(&Rig);
+    let changes: [(&str, Change); 6] = [
+        ("calibration", |r| r.mock.set_calibration("running")),
+        ("external control", |r| r.mock.set_external(true)),
+        ("expected speed", |r| r.mock.set_board_temp(45.0)),
+        ("old value", |r| {
+            r.mock.set_env("fan_update_interval_ms", Some(json!(3000)));
+        }),
+        ("declared but matching", |r| {
+            r.mock.set_env("fan_hysteresis_percent", Some(json!(6)));
+        }),
+        ("now as declared", |r| {
+            let want = Config::load(&r.cfg).unwrap().tank.environment;
+            r.mock.set_environment(want.over(&r.mock.environment()));
+        }),
+    ];
+    for (what, change) in changes {
+        let r = rig(&format!(
+            "{CURVE}\nfan_update_interval_ms = 2000\nfan_hysteresis_percent = 5"
+        ));
+        assert_eq!(
+            answer(&r, &|| change(&r), b"yes\n"),
+            (Ok(3), true),
+            "{what}"
+        );
+        assert_eq!(posts(&r).len(), 0, "{what}");
+    }
+    let r = rig(CURVE);
+    let (code, asked) = answer(&r, &|| r.mock.set_settings_fail(true), b"yes\n");
+    assert!(code.is_err() && asked);
+    assert_eq!(posts(&r).len(), 0);
 }

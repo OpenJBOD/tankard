@@ -5,6 +5,8 @@ use crate::board_fan::{self, BoardFan};
 use crate::client::{Calibration, Client, EnvironmentPatch};
 use crate::{client, config, daemon, guard};
 use clap::{Parser, Subcommand};
+use serde_json::{Map, Value};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -60,8 +62,12 @@ pub enum Cmd {
 pub enum FanAction {
     /// Show how the board differs from [tank.environment]. Never writes. Exit 5 when it differs.
     Diff,
-    /// Write what differs from [tank.environment] to the board and read it back. The speed changes at once.
-    Apply,
+    /// Write what differs from [tank.environment] to the board, after asking, and read it back. The speed changes at once.
+    Apply {
+        /// Do not ask. Every refusal still holds.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Hand fan control back to the board's own curve. Idempotent.
     Release,
 }
@@ -166,8 +172,27 @@ fn fan_diff(name: &str, c: &Client, want: &BoardFan) -> Result<u8, String> {
     Ok(if diffs.is_empty() { 0 } else { 5 })
 }
 
-/// Reads everything, decides, writes once, then trusts only what it reads back.
-fn fan_apply(name: &str, c: &Client, want: &BoardFan) -> Result<u8, String> {
+/// Who agrees to a `fan apply` write.
+pub enum Consent<'a> {
+    /// `--yes`.
+    Given,
+    /// Ask, and read the answer here.
+    Ask(&'a mut dyn BufRead),
+    /// Nobody to ask.
+    NoTerminal,
+}
+
+/// One reading of the board and what it means for the write.
+struct FanPlan {
+    before: Map<String, Value>,
+    temp: client::Temp,
+    diffs: Vec<board_fan::Diff>,
+    refused: Vec<String>,
+    /// What the operator agrees to; empty when there is nothing to send.
+    shown: String,
+}
+
+fn fan_plan(name: &str, c: &Client, want: &BoardFan) -> Result<FanPlan, String> {
     let e = |e: client::Error| e.to_string();
     let fan = c.fan().map_err(e)?;
     let temp = c.temp().map_err(e)?;
@@ -176,10 +201,6 @@ fn fan_apply(name: &str, c: &Client, want: &BoardFan) -> Result<u8, String> {
     let before = c.environment().map_err(e)?;
 
     let diffs = want.diff(&before);
-    if diffs.is_empty() {
-        println!("tank {name}: the board matches [tank.environment], nothing sent");
-        return Ok(0);
-    }
     let after = want.over(&before);
     let mut refused = board_fan::refusals(&after, cal.as_ref(), &temp);
     refused.extend(
@@ -188,25 +209,109 @@ fn fan_apply(name: &str, c: &Client, want: &BoardFan) -> Result<u8, String> {
             .filter(|d| d.have.is_none())
             .map(|d| d.to_string()),
     );
-    if !refused.is_empty() {
-        for why in refused {
-            eprintln!("<3>tankard: tank {name}: fan apply refused, nothing sent: {why}");
+    let mut shown = String::new();
+    if !diffs.is_empty() {
+        for d in &diffs {
+            shown += &format!("tank {name}: {d}\n");
         }
+        let speed = match board_fan::expected_percent(&after, &temp) {
+            Some(expected) => outlook(fan.pwm.percent, expected),
+            None if refused.is_empty() => return Err("no expected speed".into()),
+            None => String::new(),
+        };
+        shown += &format!(
+            "The board's present values, to go back to:\n{}\ntank {name}: {}",
+            want.board_table(&before),
+            speed
+        );
+    }
+    Ok(FanPlan {
+        before,
+        temp,
+        diffs,
+        refused,
+        shown,
+    })
+}
+
+/// What the fan will do. One percent either way is rounding.
+fn outlook(now: u8, expected: u8) -> String {
+    if now.abs_diff(expected) <= 1 {
+        format!("the fan will stay about the same, {now}% now and about {expected}% after")
+    } else if expected > now {
+        format!(
+            "the fan will speed up from {now}% to about {expected}%, within about a second and with no ramp. Keep clear of the fans."
+        )
+    } else {
+        format!("the fan will slow down from {now}% to about {expected}%, with no ramp")
+    }
+}
+
+/// True when the write is refused, with the reasons printed.
+fn fan_refused(name: &str, plan: &FanPlan) -> bool {
+    for why in &plan.refused {
+        eprintln!("<3>tankard: tank {name}: fan apply refused, nothing sent: {why}");
+    }
+    !plan.refused.is_empty()
+}
+
+/// Only a typed `yes` agrees; end of input or a failed read does not.
+fn agreed(answer: &mut dyn BufRead) -> bool {
+    print!("Write this to the board? Only \"yes\" is accepted: ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    answer.read_line(&mut line).is_ok() && line.trim() == "yes"
+}
+
+/// Reads everything, decides, asks, writes once, then trusts only what it reads back.
+pub fn fan_apply(
+    name: &str,
+    c: &Client,
+    want: &BoardFan,
+    consent: Consent<'_>,
+) -> Result<u8, String> {
+    let mut plan = fan_plan(name, c, want)?;
+    if plan.diffs.is_empty() {
+        println!("tank {name}: the board matches [tank.environment], nothing sent");
+        return Ok(0);
+    }
+    if fan_refused(name, &plan) {
         return Ok(3);
     }
+    println!("{}", plan.shown);
 
-    for d in &diffs {
-        println!("tank {name}: {d}");
+    let not_sent = |why: &str| {
+        eprintln!("<3>tankard: tank {name}: nothing sent: {why}");
+        Ok(3)
+    };
+    match consent {
+        Consent::Given => {}
+        Consent::NoTerminal => {
+            return not_sent(
+                "stdin is not a terminal to ask on; use --yes to apply without asking",
+            );
+        }
+        Consent::Ask(answer) => {
+            if !agreed(answer) {
+                return not_sent("the answer was not \"yes\"");
+            }
+            // The board may have changed while the question was open.
+            let shown = plan.shown;
+            plan = fan_plan(name, c, want)?;
+            if fan_refused(name, &plan) {
+                return Ok(3);
+            }
+            if plan.shown != shown {
+                return not_sent("the values shown have changed since; run it again");
+            }
+        }
     }
-    println!(
-        "The board's present values, to go back to:\n{}",
-        want.board_table(&before)
-    );
-    let expected = board_fan::expected_percent(&after, &temp).ok_or("no expected speed")?;
-    println!(
-        "tank {name}: fan {}% now, about {expected}% within seconds, with no ramp",
-        fan.pwm.percent
-    );
+    let FanPlan {
+        before,
+        temp,
+        diffs,
+        ..
+    } = plan;
 
     let posted = c.patch_environment(&EnvironmentPatch::Fan(want.only(&diffs)));
     if let Err(e) = &posted {
@@ -327,7 +432,7 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, String> {
             );
         }
         Cmd::Fan {
-            action: Some(action @ (FanAction::Diff | FanAction::Apply)),
+            action: Some(action @ (FanAction::Diff | FanAction::Apply { .. })),
         } => {
             let want = &cfg.tank.environment;
             if want.declared().is_empty() {
@@ -336,8 +441,18 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, String> {
             }
             let c = client(&cfg)?;
             return match action {
-                FanAction::Diff => fan_diff(&name, &c, want),
-                _ => fan_apply(&name, &c, want),
+                FanAction::Apply { yes } => {
+                    let mut stdin = std::io::stdin().lock();
+                    let consent = if *yes {
+                        Consent::Given
+                    } else if stdin.is_terminal() {
+                        Consent::Ask(&mut stdin)
+                    } else {
+                        Consent::NoTerminal
+                    };
+                    fan_apply(&name, &c, want, consent)
+                }
+                _ => fan_diff(&name, &c, want),
             }
             .map(ExitCode::from);
         }

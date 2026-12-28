@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+- feat: `[tank.environment]` declares the board's own fan settings: `fan_curve`, `fan_hysteresis_percent`, `fan_update_interval_ms`, `primary_temp_source` and `fan_external_timeout_s`. `fan diff` shows how the board differs (exit 5) and never writes. `fan apply` writes the difference and reads it back, or refuses with exit 3. The board's curve reads the board's probe, not the drives, and a new curve changes the fan speed at once with no ramp. The daemon still cannot write settings.
+- change: `fan release` sends only `use_external_fan_control` instead of the whole block, so it cannot undo another client's change. Stop a drive-mode daemon before it.
+- fix: tank-mock merges a settings POST as the firmware does. It and the docs said that the firmware replaces the block.
+
 ## 0.1.0-rc.2 - 2026-12-25
 Metrics over a loopback port, so the unprivileged systemd unit needs no shared directory. The daemon is still in shadow mode: it never sets the fan. Tested on a Debian 13 virtual machine under the shipped unit, with a stand-in board and an emulated drive; not yet with a real board or drive.
 

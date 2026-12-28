@@ -1,6 +1,9 @@
-//! Command line. Exit codes: 0 ok, 1 error, 2 usage, 3 power-off refused, 4 wait timed out.
+//! Command line. Exit codes: 0 ok, 1 error, 2 usage, 3 refused with nothing
+//! sent (`power off`, `fan apply`), 4 wait timed out, 5 `fan diff` found a difference.
 
-use crate::{client::Client, config, daemon, guard};
+use crate::board_fan::{self, BoardFan};
+use crate::client::{Calibration, Client, EnvironmentPatch};
+use crate::{client, config, daemon, guard};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -31,7 +34,7 @@ pub enum Cmd {
     Status,
     /// Print temperatures.
     Temp,
-    /// Print fan state, or release external fan control.
+    /// Print fan state, compare or apply the board's own fan settings, or release external fan control.
     Fan {
         #[command(subcommand)]
         action: Option<FanAction>,
@@ -55,6 +58,10 @@ pub enum Cmd {
 
 #[derive(Debug, Subcommand)]
 pub enum FanAction {
+    /// Show how the board differs from [tank.environment]. Never writes. Exit 5 when it differs.
+    Diff,
+    /// Write what differs from [tank.environment] to the board and read it back. The speed changes at once.
+    Apply,
     /// Hand fan control back to the board's own curve. Idempotent.
     Release,
 }
@@ -114,6 +121,133 @@ pub fn run(cli: Cli) -> ExitCode {
 
 fn client(cfg: &config::Config) -> Result<Client, String> {
     Client::new(&cfg.tank.url, &token()?, &cfg.tls).map_err(|e| e.to_string())
+}
+
+/// `None` when the firmware has no calibration, which it says with a 404.
+fn calibration(c: &Client) -> Result<Option<Calibration>, client::Error> {
+    match c.calibration() {
+        Err(e) if e.status == Some(404) => Ok(None),
+        r => r.map(Some),
+    }
+}
+
+fn fan_diff(name: &str, c: &Client, want: &BoardFan) -> Result<u8, String> {
+    let e = |e: client::Error| e.to_string();
+    let temp = c.temp().map_err(e)?;
+    let cal = calibration(c).map_err(e)?;
+    let board = c.environment().map_err(e)?;
+    let diffs = want.diff(&board);
+    for d in &diffs {
+        println!("tank {name}: {d}");
+    }
+    if diffs.is_empty() {
+        println!("tank {name}: the board matches [tank.environment]");
+    }
+    let info = [
+        "fan_pwm_base_hz",
+        "fan_min_drive_percent",
+        "fan_cal_min_spin_percent",
+        "fan_cal_max_rpm",
+    ]
+    .map(|k| {
+        format!(
+            "{k} {}",
+            board.get(k).map_or("absent".into(), |v| v.to_string())
+        )
+    });
+    let state = cal.as_ref().map_or("absent", |c| c.state.as_str());
+    println!(
+        "tank {name}: not managed: {}, calibration {state}",
+        info.join(", ")
+    );
+    for why in board_fan::refusals(&want.over(&board), cal.as_ref(), &temp) {
+        eprintln!("<4>tankard: tank {name}: `fan apply` would refuse: {why}");
+    }
+    Ok(if diffs.is_empty() { 0 } else { 5 })
+}
+
+/// Reads everything, decides, writes once, then trusts only what it reads back.
+fn fan_apply(name: &str, c: &Client, want: &BoardFan) -> Result<u8, String> {
+    let e = |e: client::Error| e.to_string();
+    let fan = c.fan().map_err(e)?;
+    let temp = c.temp().map_err(e)?;
+    // Before the settings: a sweep saves its result before it reports done.
+    let cal = calibration(c).map_err(e)?;
+    let before = c.environment().map_err(e)?;
+
+    let diffs = want.diff(&before);
+    if diffs.is_empty() {
+        println!("tank {name}: the board matches [tank.environment], nothing sent");
+        return Ok(0);
+    }
+    let after = want.over(&before);
+    let mut refused = board_fan::refusals(&after, cal.as_ref(), &temp);
+    refused.extend(
+        diffs
+            .iter()
+            .filter(|d| d.have.is_none())
+            .map(|d| d.to_string()),
+    );
+    if !refused.is_empty() {
+        for why in refused {
+            eprintln!("<3>tankard: tank {name}: fan apply refused, nothing sent: {why}");
+        }
+        return Ok(3);
+    }
+
+    for d in &diffs {
+        println!("tank {name}: {d}");
+    }
+    println!(
+        "The board's present values, to go back to:\n{}",
+        want.board_table(&before)
+    );
+    let expected = board_fan::expected_percent(&after, &temp).ok_or("no expected speed")?;
+    println!(
+        "tank {name}: fan {}% now, about {expected}% within seconds, with no ramp",
+        fan.pwm.percent
+    );
+
+    let posted = c.patch_environment(&EnvironmentPatch::Fan(want.only(&diffs)));
+    if let Err(e) = &posted {
+        eprintln!("<4>tankard: tank {name}: {e}; reading the settings back");
+    }
+    let unread = |e: client::Error| {
+        format!("tank {name}: the write was sent but not confirmed, the board may be changed: {e}")
+    };
+    let now = c.environment().map_err(unread)?;
+    let cal = calibration(c).map_err(unread)?;
+    for line in board_fan::changed_elsewhere(want, &before, &now) {
+        println!("tank {name}: changed meanwhile, not by this command: {line}");
+    }
+    let mut wrong: Vec<String> = want
+        .diff(&now)
+        .iter()
+        .map(|d| format!("not applied: {d}"))
+        .collect();
+    wrong.extend(board_fan::refusals(&now, cal.as_ref(), &temp));
+    if !wrong.is_empty() {
+        for w in wrong {
+            eprintln!("<3>tankard: tank {name}: after the write: {w}");
+        }
+        return Err(format!(
+            "tank {name}: the board is not as declared and may be partly changed"
+        ));
+    }
+    println!("tank {name}: applied and read back");
+
+    std::thread::sleep(Duration::from_secs(3));
+    match c.fan() {
+        Ok(f) => println!(
+            "tank {name}: fan {}% {} rpm, calibrated top {} rpm",
+            f.pwm.percent,
+            f.fan.rpm,
+            now.get("fan_cal_max_rpm")
+                .map_or("unknown".into(), |v| v.to_string())
+        ),
+        Err(e) => eprintln!("<4>tankard: tank {name}: {e}"),
+    }
+    Ok(0)
 }
 
 fn dispatch(cli: &Cli) -> Result<ExitCode, String> {
@@ -191,6 +325,21 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, String> {
                     "already released"
                 }
             );
+        }
+        Cmd::Fan {
+            action: Some(action @ (FanAction::Diff | FanAction::Apply)),
+        } => {
+            let want = &cfg.tank.environment;
+            if want.declared().is_empty() {
+                println!("tank {name}: nothing declared in [tank.environment]");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let c = client(&cfg)?;
+            return match action {
+                FanAction::Diff => fan_diff(&name, &c, want),
+                _ => fan_apply(&name, &c, want),
+            }
+            .map(ExitCode::from);
         }
         Cmd::Led { state: None } => {
             let s = client(&cfg)?.status().map_err(|e| e.to_string())?;

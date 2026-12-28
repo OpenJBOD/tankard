@@ -1,9 +1,10 @@
 //! Typed Tank API client. Bearer token only, no cookies. Types ignore unknown
-//! fields; the settings `environment` block keeps them so a write echoes what it read.
+//! fields. A settings write names only the keys it changes; the board keeps the rest.
 
+use crate::board_fan::BoardFan;
 use crate::config::TlsSection;
 use crate::pin::{Pin, PinConnector};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::io::Read;
 use std::time::Duration;
@@ -192,13 +193,13 @@ impl std::fmt::Debug for NewToken {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct CurvePoint {
     pub temperature: f64,
     pub fan_percent: u8,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Environment {
     pub use_external_fan_control: bool,
     pub fan_curve: Vec<CurvePoint>,
@@ -206,11 +207,19 @@ pub struct Environment {
     pub other: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Settings {
     pub environment: Environment,
     #[serde(flatten)]
     pub rest: Map<String, Value>,
+}
+
+/// Every settings write there is. No other key and no other block can be sent.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EnvironmentPatch {
+    Fan(BoardFan),
+    /// `use_external_fan_control = false`; there is no way to turn it on.
+    ExternalOff,
 }
 
 impl Environment {
@@ -355,6 +364,14 @@ impl Client {
     pub fn settings(&self) -> Res<Settings> {
         self.get_json("/api/settings")
     }
+    /// The `environment` block as the board sends it, whatever its keys.
+    pub fn environment(&self) -> Res<Map<String, Value>> {
+        #[derive(Deserialize)]
+        struct Raw {
+            environment: Map<String, Value>,
+        }
+        self.get_json("/api/settings").map(|r: Raw| r.environment)
+    }
     pub fn tokens(&self) -> Res<Vec<TokenMeta>> {
         self.get_json("/api/tokens")
     }
@@ -397,7 +414,21 @@ impl Client {
     pub fn fan_calibrate(&self, action: &str) -> Res<StatusReply> {
         self.post_form("/api/fan/calibrate", &format!("action={action}"))
     }
-    pub fn post_environment(&self, env: &Environment) -> Res<()> {
+    /// One POST, never retried. The board keeps every key that is not sent.
+    ///
+    /// The `compile_fail` test on [`Reader`] is this call on the other type:
+    ///
+    /// ```no_run
+    /// let c = tankard::client::Client::new("http://x", "t", &tankard::config::TlsSection::http()).unwrap();
+    /// c.patch_environment(&tankard::client::EnvironmentPatch::ExternalOff);
+    /// ```
+    pub fn patch_environment(&self, patch: &EnvironmentPatch) -> Res<()> {
+        let env = match patch {
+            EnvironmentPatch::Fan(fan) => Value::Object(fan.declared()),
+            EnvironmentPatch::ExternalOff => {
+                serde_json::json!({ "use_external_fan_control": false })
+            }
+        };
         self.post_json::<StatusReply>("/api/settings", &serde_json::json!({ "environment": env }))
             .map(|_| ())
     }
@@ -462,15 +493,12 @@ impl Client {
         .map(|_| ())
     }
 
-    /// Idempotent. Posts the whole `environment` block (a partial post would
-    /// clobber other fields); true when it changed something.
+    /// Idempotent, confirmed by reading back; true when it changed something.
     pub fn fan_release(&self) -> Res<bool> {
-        let mut env = self.settings()?.environment;
-        if !env.use_external_fan_control {
+        if !self.settings()?.environment.use_external_fan_control {
             return Ok(false);
         }
-        env.use_external_fan_control = false;
-        self.post_environment(&env)?;
+        self.patch_environment(&EnvironmentPatch::ExternalOff)?;
         if self.settings()?.environment.use_external_fan_control {
             return Err(err("fan release did not take effect".into()));
         }
@@ -483,6 +511,11 @@ impl Client {
 /// ```compile_fail,E0599
 /// let r = tankard::client::Reader::new("http://x", "t", &tankard::config::TlsSection::http()).unwrap();
 /// r.set_power(true);
+/// ```
+///
+/// ```compile_fail,E0599
+/// let r = tankard::client::Reader::new("http://x", "t", &tankard::config::TlsSection::http()).unwrap();
+/// r.patch_environment(&tankard::client::EnvironmentPatch::ExternalOff);
 /// ```
 pub struct Reader(Client);
 

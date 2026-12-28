@@ -2,7 +2,8 @@
 
 use serde_json::json;
 use tank_mock::{Admin, Mock, Options};
-use tankard::client::Client;
+use tankard::board_fan::BoardFan;
+use tankard::client::{Client, EnvironmentPatch};
 use tankard::config::TlsSection;
 
 fn c(m: &Mock) -> Client {
@@ -240,24 +241,41 @@ fn certificates_upload_is_multipart_with_both_parts() {
 }
 
 #[test]
-fn post_environment_wraps_the_block() {
+fn patch_environment_sends_only_what_it_holds() {
     let m = Mock::start("secret").unwrap();
     let c = c(&m);
-    let mut env = c.settings().unwrap().environment;
-    env.use_external_fan_control = true;
-    env.other.insert("fan_hysteresis_percent".into(), json!(9));
-    c.post_environment(&env).unwrap();
-    let w = m.writes().pop().unwrap();
+    let fan = BoardFan {
+        fan_curve: Some(vec![
+            [25.0, 30.0],
+            [35.5, 40.0],
+            [40.0, 55.0],
+            [45.0, 75.0],
+            [50.0, 100.0],
+        ]),
+        fan_hysteresis_percent: Some(9),
+        ..BoardFan::default()
+    };
+    c.patch_environment(&EnvironmentPatch::Fan(fan)).unwrap();
+    c.patch_environment(&EnvironmentPatch::ExternalOff).unwrap();
+    let w = m.writes();
+    assert!(w.iter().all(|w| w.method == "POST"
+        && w.path == "/api/settings"
+        && w.content_type == "application/json"));
+    let body = |i: usize| serde_json::from_str::<serde_json::Value>(&w[i].body).unwrap();
     assert_eq!(
-        (w.method.as_str(), w.path.as_str()),
-        ("POST", "/api/settings")
+        body(0),
+        json!({"environment": {"fan_hysteresis_percent": 9, "fan_curve": [
+            {"temperature": 25.0, "fan_percent": 30},
+            {"temperature": 35.5, "fan_percent": 40},
+            {"temperature": 40.0, "fan_percent": 55},
+            {"temperature": 45.0, "fan_percent": 75},
+            {"temperature": 50.0, "fan_percent": 100}
+        ]}})
     );
-    assert_eq!(w.content_type, "application/json");
-    let body: serde_json::Value = serde_json::from_str(&w.body).unwrap();
-    assert_eq!(body.as_object().unwrap().len(), 1);
-    assert_eq!(body["environment"]["use_external_fan_control"], json!(true));
-    assert_eq!(body["environment"]["fan_hysteresis_percent"], json!(9));
-    assert!(body["environment"]["fan_curve"].is_array());
+    assert_eq!(
+        body(1),
+        json!({"environment": {"use_external_fan_control": false}})
+    );
 }
 
 #[test]
@@ -322,7 +340,7 @@ fn unknown_fields_are_ignored_and_missing_read_fields_fail() {
 }
 
 #[test]
-fn fan_release_is_idempotent_whole_block_rmw() {
+fn fan_release_is_idempotent_and_sends_one_key() {
     let m = Mock::start("secret").unwrap();
     let cl = c(&m);
     assert!(!cl.fan_release().unwrap());
@@ -342,8 +360,8 @@ fn fan_release_is_idempotent_whole_block_rmw() {
     assert_eq!(w.len(), 1);
     let posted: serde_json::Value = serde_json::from_str(&w[0].body).unwrap();
     assert_eq!(
-        posted["environment"].as_object().unwrap().len(),
-        after.len()
+        posted,
+        json!({"environment": {"use_external_fan_control": false}})
     );
     assert!(!cl.fan_release().unwrap());
     assert_eq!(m.writes().len(), 1);

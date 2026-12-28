@@ -1,5 +1,6 @@
 //! tankard: host-side companion for OpenJBOD Tank boards.
 
+pub mod board_fan;
 pub mod cli;
 pub mod client;
 pub mod config;

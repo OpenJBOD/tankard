@@ -1,6 +1,6 @@
-//! Stateful mock of the Tank HTTP API for tests: bearer auth, power, the whole
-//! `environment` block, duty and uptime. Every request is logged. Faults are
-//! injected with methods (`reboot`, `set_fail500`, `set_drop`, `set_silent`).
+//! Stateful mock of the Tank HTTP API for tests: bearer auth, power, the
+//! `environment` block, calibration state, probes, duty and uptime. Every request is logged. Faults are
+//! injected with methods (`reboot`, `set_fail500`, `set_drop`, `set_save_fail`, ...).
 //! Plain HTTP, or HTTPS with a caller-supplied rustls server config.
 
 use serde_json::{Map, Value, json};
@@ -65,6 +65,19 @@ pub struct Options {
     /// Answer like release v1.0.0-rc: short `/api/fan` and `environment`
     /// bodies, and no calibration endpoint.
     pub v1_0_0_rc: bool,
+    /// Answer like Tank `main` before `fan_external_timeout_s` was added.
+    pub no_external_timeout: bool,
+}
+
+/// What changes on the board right after it saved a settings POST.
+#[derive(Debug, Clone, Default)]
+pub struct AfterPost {
+    /// Merged into the `environment` block.
+    pub environment: Map<String, Value>,
+    /// New `state` of `GET /api/fan/calibrate`.
+    pub calibration: Option<String>,
+    /// `GET /api/settings` answers 500 from then on.
+    pub fail_settings: bool,
 }
 
 #[derive(Debug)]
@@ -76,7 +89,10 @@ struct State {
     beacon: bool,
     duty_percent: u8,
     board_temp: f64,
-    temp_source: String,
+    /// Overrides the `active_source` the probes and settings give.
+    temp_source: Option<String>,
+    onboard_valid: bool,
+    header_temp: Option<f64>,
     boot: Instant,
     /// Uptime already accrued at `boot`; a fresh mock starts an hour in so a reboot always lowers it.
     uptime_base_ms: u64,
@@ -87,6 +103,14 @@ struct State {
     fail500: bool,
     fan_fail500: bool,
     info_fail500: bool,
+    temp_fail500: bool,
+    settings_fail500: bool,
+    calibration: String,
+    calibration_fail500: bool,
+    before_post: Map<String, Value>,
+    after_post: AfterPost,
+    save_fail: Option<String>,
+    lose_settings_reply: bool,
     tach_valid: bool,
     fan_valid: bool,
     drop_conn: bool,
@@ -97,6 +121,7 @@ struct State {
 pub fn default_environment() -> Map<String, Value> {
     let v = json!({
         "use_external_fan_control": false,
+        "fan_external_timeout_s": 0,
         "fan_update_interval_ms": 5000,
         "fan_hysteresis_percent": 5,
         "primary_temp_source": 0,
@@ -165,6 +190,9 @@ impl Mock {
         if opts.v1_0_0_rc {
             environment.retain(|k, _| RC_ENVIRONMENT.contains(&k.as_str()));
         }
+        if opts.no_external_timeout {
+            environment.remove("fan_external_timeout_s");
+        }
         let state = Arc::new(Mutex::new(State {
             token: token.to_owned(),
             opts,
@@ -173,7 +201,9 @@ impl Mock {
             beacon: false,
             duty_percent: 25,
             board_temp: 31.5,
-            temp_source: "onboard".to_owned(),
+            temp_source: None,
+            onboard_valid: true,
+            header_temp: None,
             boot: Instant::now(),
             uptime_base_ms: 3_600_000,
             environment,
@@ -193,6 +223,14 @@ impl Mock {
             fail500: false,
             fan_fail500: false,
             info_fail500: false,
+            temp_fail500: false,
+            settings_fail500: false,
+            calibration: "idle".to_owned(),
+            calibration_fail500: false,
+            before_post: Map::new(),
+            after_post: AfterPost::default(),
+            save_fail: None,
+            lose_settings_reply: false,
             tach_valid: true,
             fan_valid: true,
             drop_conn: false,
@@ -303,6 +341,66 @@ impl Mock {
             .insert("use_external_fan_control".into(), json!(on));
     }
 
+    /// Set or, with `None`, remove one `environment` key.
+    pub fn set_env(&self, key: &str, value: Option<Value>) {
+        let mut s = self.st();
+        match value {
+            Some(v) => s.environment.insert(key.to_owned(), v),
+            None => s.environment.remove(key),
+        };
+    }
+
+    /// Another client's write: merged into the `environment` block just before
+    /// the next settings POST is handled.
+    pub fn change_before_post(&self, env: Map<String, Value>) {
+        self.st().before_post = env;
+    }
+
+    /// Applied once, just after the next settings POST is handled.
+    pub fn change_after_post(&self, change: AfterPost) {
+        self.st().after_post = change;
+    }
+
+    /// Saving a new value of this `environment` key fails: the POST answers
+    /// 500, and the keys the firmware saves before it are kept.
+    pub fn set_save_fail(&self, key: Option<&str>) {
+        self.st().save_fail = key.map(str::to_owned);
+    }
+
+    /// Handle settings POSTs but close the connection without a reply.
+    pub fn set_lose_settings_reply(&self, on: bool) {
+        self.st().lose_settings_reply = on;
+    }
+
+    /// Fail only `GET /api/settings`.
+    pub fn set_settings_fail(&self, on: bool) {
+        self.st().settings_fail500 = on;
+    }
+
+    /// `state` of `GET /api/fan/calibrate`.
+    pub fn set_calibration(&self, state: &str) {
+        self.st().calibration = state.to_owned();
+    }
+
+    /// Fail only `GET /api/fan/calibrate`.
+    pub fn set_calibration_fail(&self, on: bool) {
+        self.st().calibration_fail500 = on;
+    }
+
+    /// Fail only `GET /api/temp`.
+    pub fn set_temp_fail(&self, on: bool) {
+        self.st().temp_fail500 = on;
+    }
+
+    pub fn set_onboard_valid(&self, on: bool) {
+        self.st().onboard_valid = on;
+    }
+
+    /// Connect a header probe that reads this, or with `None` remove it.
+    pub fn set_header_temp(&self, c: Option<f64>) {
+        self.st().header_temp = c;
+    }
+
     pub fn set_powered(&self, on: bool) {
         self.st().powered = on;
     }
@@ -318,7 +416,7 @@ impl Mock {
 
     /// `active_source` of `/api/temp`; "none" reads 0.0, as with no working probe.
     pub fn set_temp_source(&self, source: &str) {
-        self.st().temp_source = source.to_owned();
+        self.st().temp_source = Some(source.to_owned());
     }
 
     pub fn set_board_temp(&self, c: f64) {
@@ -461,7 +559,11 @@ fn serve(mut conn: impl Read + Write, state: &Mutex<State>) -> std::io::Result<(
         } else if s.fail500 {
             js(500, json!({"status": "error"}))
         } else {
-            route(&mut s, &method, path, query, &body, &raw, &ctype)
+            let reply = route(&mut s, &method, path, query, &body, &raw, &ctype);
+            if s.lose_settings_reply && (method.as_str(), path) == ("POST", "/api/settings") {
+                return Ok(());
+            }
+            reply
         }
     };
     write!(
@@ -483,6 +585,106 @@ fn external(s: &State) -> bool {
 
 fn shown_duty(s: &State) -> u8 {
     if external(s) { s.duty_percent } else { 40 }
+}
+
+/// The probe the fan loop uses and its reading: the chosen one, else the other
+/// one, else the chip's own sensor.
+fn active_probe(s: &State) -> (&str, f64) {
+    let onboard = s.onboard_valid.then_some(("onboard", s.board_temp));
+    let header = s.header_temp.map(|t| ("header", t));
+    let probe = if s.environment.get("primary_temp_source") == Some(&json!(1)) {
+        header.or(onboard)
+    } else {
+        onboard.or(header)
+    };
+    let (name, t) = probe.unwrap_or(("rp2040", 36.3));
+    match s.temp_source.as_deref() {
+        Some("none") => ("none", 0.0),
+        Some(name) => (name, t),
+        None => (name, t),
+    }
+}
+
+/// The `environment` keys the firmware takes from a POST, in the order it saves
+/// them. `fan_cal_*` are read-only.
+const SAVE_ORDER: [&str; 12] = [
+    "use_external_fan_control",
+    "fan_external_timeout_s",
+    "fan_update_interval_ms",
+    "fan_hysteresis_percent",
+    "primary_temp_source",
+    "fan_pwm_base_hz",
+    "fan_pwm_divide",
+    "fan_tach_pulses_per_rev",
+    "fan_tach_edges",
+    "fan_tach_range",
+    "fan_min_drive_percent",
+    "fan_curve",
+];
+
+/// `new` as the firmware parses and stores it over `old`; `None` when its parser
+/// fails, which fails the whole body. Narrow fields wrap: 300% is stored as 44%.
+fn parse_env(key: &str, old: &Value, new: &Value) -> Option<Value> {
+    let int = |v: &Value| v.as_i64().and_then(|n| i32::try_from(n).ok());
+    match key {
+        "use_external_fan_control" => new.as_bool().map(Value::from),
+        "fan_external_timeout_s" | "fan_update_interval_ms" | "fan_pwm_base_hz" => {
+            int(new).map(|n| json!(n as u32))
+        }
+        "fan_curve" => {
+            // Points left out keep their value, by position.
+            let mut points = old.as_array()?.clone();
+            for (i, p) in new.as_array()?.iter().enumerate() {
+                let point = points.get_mut(i)?;
+                let p = p.as_object()?;
+                if let Some(t) = p.get("temperature") {
+                    // Read back with one decimal.
+                    point["temperature"] = json!((t.as_f64()? * 10.0).round() / 10.0);
+                }
+                if let Some(n) = p.get("fan_percent") {
+                    point["fan_percent"] = json!(int(n)? as u8);
+                }
+            }
+            Some(Value::Array(points))
+        }
+        _ => int(new).map(|n| json!(n as u8)),
+    }
+}
+
+/// A posted `environment` block. Like the firmware it merges: a key left out
+/// keeps its value, and unknown and read-only keys are ignored. The firmware's
+/// range checks on the PWM and tach keys are not modelled.
+fn post_environment(s: &mut State, posted: &Map<String, Value>) -> Result<(), Reply> {
+    let bad_json = || js(400, json!({"status": "error", "error": "bad_json"}));
+    let failed = || {
+        js(
+            500,
+            json!({"status": "settings_error", "error": "Failed to save settings"}),
+        )
+    };
+    let mut parsed = Vec::new();
+    for key in SAVE_ORDER {
+        // A key the block does not have is one this firmware does not know.
+        if let (Some(old), Some(new)) = (s.environment.get(key), posted.get(key)) {
+            parsed.push((key, parse_env(key, old, new).ok_or_else(bad_json)?));
+        }
+    }
+    if parsed
+        .iter()
+        .any(|(k, v)| *k == "fan_external_timeout_s" && v.as_u64() > Some(86_400))
+    {
+        return Err(failed());
+    }
+    for (key, value) in parsed {
+        if s.environment.get(key) == Some(&value) {
+            continue;
+        }
+        if s.save_fail.as_deref() == Some(key) {
+            return Err(failed());
+        }
+        s.environment.insert(key.to_owned(), value);
+    }
+    Ok(())
 }
 
 /// 400 in the `{status, error}` shape (fan, settings).
@@ -621,16 +823,24 @@ fn route(
                 body: Vec::new(),
             }
         }
-        ("GET", "/api/temp") => js(
-            200,
-            json!({
-                "status": "temp_reading", "primary_source": 0, "active_source": s.temp_source,
-                "active_temperature": if s.temp_source == "none" { 0.0 } else { t },
-                "ds18b20": {"temperature": t, "valid": true, "unit": "celsius"},
-                "ds18b20_ext": {"temperature": 0.0, "valid": false, "present": false, "unit": "celsius"},
-                "rp2040": {"temperature": 36.3, "valid": true, "unit": "celsius"}
-            }),
-        ),
+        ("GET", "/api/temp") if s.temp_fail500 => js(500, json!({"status": "error"})),
+        ("GET", "/api/temp") => {
+            let (source, active) = active_probe(s);
+            let header = s.header_temp.is_some();
+            js(
+                200,
+                json!({
+                    "status": "temp_reading",
+                    "primary_source": s.environment.get("primary_temp_source"),
+                    "active_source": source, "active_temperature": active,
+                    "ds18b20": {"temperature": if s.onboard_valid { t } else { 0.0 },
+                        "valid": s.onboard_valid, "unit": "celsius"},
+                    "ds18b20_ext": {"temperature": s.header_temp.unwrap_or(0.0),
+                        "valid": header, "present": header, "unit": "celsius"},
+                    "rp2040": {"temperature": 36.3, "valid": true, "unit": "celsius"}
+                }),
+            )
+        }
         ("GET", "/api/fan") if s.fan_fail500 => js(500, json!({"status": "error"})),
         ("GET", "/api/fan") if !s.fan_valid => js(
             500,
@@ -682,10 +892,13 @@ fn route(
             )
         }
         (_, "/api/fan/calibrate") if s.opts.v1_0_0_rc => js(404, json!({"status": "not_found"})),
+        ("GET", "/api/fan/calibrate") if s.calibration_fail500 => {
+            js(500, json!({"status": "error"}))
+        }
         ("GET", "/api/fan/calibrate") => js(
             200,
             json!({
-                "state": "idle", "phase": "none", "progress_percent": 0, "elapsed_ms": 0,
+                "state": s.calibration, "phase": "none", "progress_percent": 0, "elapsed_ms": 0,
                 "abort_reason": null,
                 "result": {
                     "tach_present": true, "monotonic": true, "atx_power_on": true,
@@ -708,6 +921,7 @@ fn route(
                 _ => js(202, json!({"status": "calibration_started"})),
             }
         }
+        ("GET", "/api/settings") if s.settings_fail500 => js(500, json!({"status": "error"})),
         ("GET", "/api/settings") => {
             let mut all = s.other_settings.clone();
             all.insert("environment".into(), Value::Object(s.environment.clone()));
@@ -717,29 +931,32 @@ fn route(
             let Ok(Value::Object(posted)) = serde_json::from_str::<Value>(body) else {
                 return js(400, json!({"status": "error", "error": "bad_json"}));
             };
+            let mut before = std::mem::take(&mut s.before_post);
+            s.environment.append(&mut before);
+            let saved = match posted.get("environment") {
+                Some(Value::Object(env)) => post_environment(s, env),
+                _ => Ok(()),
+            };
+            let mut after = std::mem::take(&mut s.after_post);
+            s.environment.append(&mut after.environment);
+            s.settings_fail500 |= after.fail_settings;
+            if let Some(state) = after.calibration {
+                s.calibration = state;
+            }
+            if let Err(reply) = saved {
+                return reply;
+            }
             for (k, v) in posted {
-                // Like the firmware, ignore unknown keys and values of the wrong type.
-                match (k.as_str(), v) {
-                    // The firmware replaces the whole block it is handed.
-                    ("environment", Value::Object(env)) => {
-                        let known = default_environment();
-                        s.environment = env
-                            .into_iter()
-                            .filter(|(k, v)| known.get(k).is_none_or(|old| fits(old, v)))
-                            .collect();
-                    }
-                    (_, Value::Object(o)) => {
-                        if let Some(Value::Object(group)) = s.other_settings.get_mut(&k) {
-                            for (key, new) in o {
-                                if group.get(&key).is_some_and(|old| fits(old, &new))
-                                    && enum_ok(&key, &new)
-                                {
-                                    group.insert(key, new);
-                                }
-                            }
+                // Ignore unknown keys and values of the wrong type.
+                if let (Value::Object(o), Some(Value::Object(group))) =
+                    (v, s.other_settings.get_mut(&k))
+                {
+                    for (key, new) in o {
+                        if group.get(&key).is_some_and(|old| fits(old, &new)) && enum_ok(&key, &new)
+                        {
+                            group.insert(key, new);
                         }
                     }
-                    _ => {}
                 }
             }
             js(
@@ -869,4 +1086,71 @@ fn power_state(s: &State) -> String {
     s.power_state
         .clone()
         .unwrap_or_else(|| if s.powered { "on" } else { "off" }.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn post(m: &Mock, env: Value) -> u16 {
+        let body = json!({"environment": env}).to_string();
+        let mut s = TcpStream::connect(m.addr).unwrap();
+        write!(
+            s,
+            "POST /api/settings HTTP/1.1\r\nAuthorization: Bearer t\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        let mut reply = String::new();
+        s.read_to_string(&mut reply).unwrap();
+        reply[9..12].parse().unwrap()
+    }
+
+    #[test]
+    fn a_settings_post_merges() {
+        let m = Mock::start("t").unwrap();
+        m.set_env("from_newer_firmware", Some(json!(1)));
+        let mut want = m.environment();
+        let sent = json!({"fan_hysteresis_percent": 7, "fan_cal_min_spin_percent": 0,
+            "fan_cal_max_rpm": 0, "not_a_setting": 1});
+        assert_eq!(post(&m, sent), 200);
+        want.insert("fan_hysteresis_percent".into(), json!(7));
+        assert_eq!(m.environment(), want);
+        // A short curve overwrites by position, and a percent wraps at 256.
+        let short = json!({"fan_curve": [{"temperature": 21.04, "fan_percent": 300}]});
+        assert_eq!(post(&m, short), 200);
+        want["fan_curve"][0] = json!({"temperature": 21.0, "fan_percent": 44});
+        assert_eq!(m.environment(), want);
+    }
+
+    #[test]
+    fn a_body_the_firmware_cannot_parse_or_save_changes_nothing() {
+        let m = Mock::start("t").unwrap();
+        let want = m.environment();
+        for (env, code) in [
+            (
+                json!({"fan_hysteresis_percent": 7, "primary_temp_source": "1"}),
+                400,
+            ),
+            (json!({"fan_curve": [{"fan_percent": 30.5}]}), 400),
+            (
+                json!({"fan_hysteresis_percent": 7, "fan_external_timeout_s": 86401}),
+                500,
+            ),
+        ] {
+            assert_eq!(post(&m, env), code);
+            assert_eq!(m.environment(), want);
+        }
+    }
+
+    #[test]
+    fn older_firmware_ignores_the_external_timeout() {
+        let opts = Options {
+            no_external_timeout: true,
+            ..Options::default()
+        };
+        let m = Mock::start_with("t", opts).unwrap();
+        assert_eq!(post(&m, json!({"fan_external_timeout_s": 60})), 200);
+        assert!(!m.environment().contains_key("fan_external_timeout_s"));
+    }
 }

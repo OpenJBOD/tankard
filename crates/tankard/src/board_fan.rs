@@ -41,6 +41,15 @@ fn one_decimal(v: f64) -> bool {
     (v * 10.0).round() / 10.0 == v
 }
 
+/// Every key of `BoardFan`.
+const KEYS: [&str; 5] = [
+    "fan_curve",
+    "fan_hysteresis_percent",
+    "fan_update_interval_ms",
+    "primary_temp_source",
+    "fan_external_timeout_s",
+];
+
 impl BoardFan {
     /// The firmware checks almost none of this for a settings POST.
     pub fn check(&self) -> Result<(), String> {
@@ -139,11 +148,16 @@ impl BoardFan {
         after
     }
 
-    /// The board's present values of the declared keys, as config text. A value
-    /// the config would reject, such as a timeout of 0, is a comment.
+    /// The board's present values of the declared keys, or of every key when
+    /// none is declared, as config text. A value the config would reject, such
+    /// as a timeout of 0, is a comment.
     pub fn board_table(&self, board: &Map<String, Value>) -> String {
+        let declared = self.declared();
         let mut s = "[tank.environment]\n".to_owned();
-        for key in self.declared().keys() {
+        for key in KEYS {
+            if !declared.is_empty() && !declared.contains_key(key) {
+                continue;
+            }
             if let Some(v) = board.get(key) {
                 let line = format!("{key} = {}", as_toml(v));
                 let fits = toml::from_str::<BoardFan>(&line).is_ok_and(|f| f.check().is_ok());

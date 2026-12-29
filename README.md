@@ -150,7 +150,7 @@ fan_curve = [[25.0, 30.0], [35.0, 40.0], [40.0, 55.0], [45.0, 75.0], [50.0, 100.
 fan_hysteresis_percent = 5
 ```
 
-`fan diff` shows what differs and warns about anything `fan apply` would refuse. `fan apply` prints the old values and whether the fan will speed up, slow down or stay about the same, then asks. Only `yes` goes on: it reads the board again, stops if anything shown has changed, writes the difference once and reads it back. `--yes` skips the question, not the checks below; without a terminal and without `--yes` nothing is sent. **The fan changes to the new speed at once, up or down, with no ramp**, so keep clear of the fans. Exit 1 after a write means the board may be partly changed: run `fan diff`.
+With nothing declared, `fan diff` prints the settings the board has now, ready to paste into the config. Otherwise it shows what differs and warns about anything `fan apply` would refuse. `fan apply` prints the old values and whether the fan will speed up, slow down or stay about the same, then asks. Only `yes` goes on: it reads the board again, stops if anything shown has changed, writes the difference once and reads it back. `--yes` skips the question, not the checks below; without a terminal and without `--yes` nothing is sent. **The fan changes to the new speed at once, up or down, with no ramp**, so keep clear of the fans. Exit 1 after a write means the board may be partly changed: run `fan diff`.
 
 `fan apply` refuses, and has no flag to override, when:
 

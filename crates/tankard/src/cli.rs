@@ -60,7 +60,7 @@ pub enum Cmd {
 
 #[derive(Debug, Subcommand)]
 pub enum FanAction {
-    /// Show how the board differs from [tank.environment]. Never writes. Exit 5 when it differs.
+    /// Show how the board differs from [tank.environment]. With nothing declared, show the board's settings as config text. Never writes. Exit 5 when it differs.
     Diff,
     /// Write what differs from [tank.environment] to the board, after asking, and read it back. The speed changes at once.
     Apply {
@@ -146,7 +146,11 @@ fn fan_diff(name: &str, c: &Client, want: &BoardFan) -> Result<u8, String> {
     for d in &diffs {
         println!("tank {name}: {d}");
     }
-    if diffs.is_empty() {
+    let undeclared = want.declared().is_empty();
+    if undeclared {
+        println!("tank {name}: nothing declared in [tank.environment]; the board now has:");
+        print!("{}", want.board_table(&board));
+    } else if diffs.is_empty() {
         println!("tank {name}: the board matches [tank.environment]");
     }
     let info = [
@@ -166,6 +170,9 @@ fn fan_diff(name: &str, c: &Client, want: &BoardFan) -> Result<u8, String> {
         "tank {name}: not managed: {}, calibration {state}",
         info.join(", ")
     );
+    if undeclared {
+        return Ok(0);
+    }
     for why in board_fan::refusals(&want.over(&board), cal.as_ref(), &temp) {
         eprintln!("<4>tankard: tank {name}: `fan apply` would refuse: {why}");
     }
@@ -435,7 +442,7 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, String> {
             action: Some(action @ (FanAction::Diff | FanAction::Apply { .. })),
         } => {
             let want = &cfg.tank.environment;
-            if want.declared().is_empty() {
+            if want.declared().is_empty() && matches!(action, FanAction::Apply { .. }) {
                 println!("tank {name}: nothing declared in [tank.environment]");
                 return Ok(ExitCode::SUCCESS);
             }

@@ -458,17 +458,33 @@ fn a_matching_board_is_fine_under_external_control() {
 }
 
 #[test]
-fn nothing_declared_contacts_no_board() {
+fn nothing_declared_shows_the_board_and_writes_nothing() {
     let empty = Rig::new("a", "tok-a");
     empty.declare("");
     for r in [Rig::new("a", "tok-a"), empty] {
-        for args in [&["fan", "diff"][..], &["fan", "apply"]] {
-            let (code, out, _) = r.run(args);
-            assert_eq!(code, 0);
-            assert!(out.contains("nothing declared"), "{out}");
-        }
-        assert!(r.mock.log().is_empty());
+        r.mock.set_env("fan_external_timeout_s", Some(json!(60)));
+        let (code, out, err) = r.run(&["fan", "diff"]);
+        assert_eq!((code, err.as_str()), (0, ""), "{out}");
+        assert!(out.contains("nothing declared"), "{out}");
+        assert!(out.contains("fan_min_drive_percent"), "{out}");
+        let (code, out, _) = r.run(&["fan", "apply", "--yes"]);
+        assert_eq!(code, 0);
+        assert!(out.contains("nothing declared"), "{out}");
+        assert!(r.mock.writes().is_empty(), "{:?}", r.mock.writes());
     }
+}
+
+#[test]
+fn the_board_table_of_an_empty_config_can_be_declared() {
+    let r = Rig::new("a", "tok-a");
+    r.mock.set_env("fan_external_timeout_s", Some(json!(60)));
+    let out = r.run(&["fan", "diff"]).1;
+    let lines: Vec<_> = out.lines().filter(|l| l.contains(" = ")).collect();
+    assert_eq!(lines.len(), 5, "{out}");
+    r.declare(&lines.join("\n"));
+    let (code, out, _) = r.run(&["fan", "diff"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("the board matches"), "{out}");
 }
 
 #[test]

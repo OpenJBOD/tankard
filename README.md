@@ -19,7 +19,7 @@ tankard_fan_target_percent{tank="shelf-a"} 42
 ...
 ```
 
-**Status: early, pre-releases only.** The daemon is in shadow mode: it exports the fan target but never sets the fan. The CLI can [store a fan curve on the board](#the-boards-own-fan-curve), which the board then runs by itself; that has been tested against a simulated board only. If it did, a daemon that dies would leave the fan stuck at its last speed on Tank v1.0.0-rc. Tank `main` can take the fan back after a timeout ([#12](https://github.com/OpenJBOD/tank/pull/12)), but that is off by default and in no release yet.
+**Status: early, pre-releases only.** The CLI can [store a fan curve on the board](#the-boards-own-fan-curve), which the board then runs by itself; that has been tested on one real board with one fan. The daemon is in shadow mode: it exports the fan target but never sets the fan. If it did, a daemon that dies would leave the fan stuck at its last speed on Tank v1.0.0-rc. Tank `main` can take the fan back after a timeout ([#12](https://github.com/OpenJBOD/tank/pull/12)), but that is off by default and in no release yet.
 
 ## Requirements
 
@@ -45,7 +45,7 @@ Run all the steps in one shell: later ones use `$name` and the cloned directory.
 
 1. Download the binary, or build it with `cargo build --release`. Take the newest tag from the [releases page](https://gitlab.com/dunn.dev/tankard/-/releases), and `linux-arm64` on ARM.
    ```sh
-   v=v0.1.0-rc.2 f=tankard-linux-amd64
+   v=v0.1.0-rc.3 f=tankard-linux-amd64
    git clone --branch $v https://gitlab.com/dunn.dev/tankard && cd tankard
    for s in "" .sha256 .bundle; do
      curl -fLO "https://gitlab.com/api/v4/projects/89471377/packages/generic/tankard/$v/$f$s"

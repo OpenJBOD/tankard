@@ -724,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "tank-mock"
-version = "0.1.0-rc.2"
+version = "0.1.0-rc.3"
 dependencies = [
  "rustls",
  "serde_json",
@@ -732,7 +732,7 @@ dependencies = [
 
 [[package]]
 name = "tankard"
-version = "0.1.0-rc.2"
+version = "0.1.0-rc.3"
 dependencies = [
  "base64",
  "clap",

@@ -114,6 +114,7 @@ struct State {
     tach_valid: bool,
     fan_valid: bool,
     drop_conn: bool,
+    drop_next: usize,
     silent: bool,
 }
 
@@ -234,6 +235,7 @@ impl Mock {
             tach_valid: true,
             fan_valid: true,
             drop_conn: false,
+            drop_next: 0,
             silent: false,
         }));
         let stop = Arc::new(AtomicBool::new(false));
@@ -454,6 +456,10 @@ impl Mock {
     pub fn set_drop(&self, on: bool) {
         self.st().drop_conn = on;
     }
+    /// Close the connection on the next `n` requests, without an answer.
+    pub fn drop_next(&self, n: usize) {
+        self.st().drop_next = n;
+    }
     /// Accept connections and never answer.
     pub fn set_silent(&self, on: bool) {
         self.st().silent = on;
@@ -538,6 +544,10 @@ fn serve(mut conn: impl Read + Write, state: &Mutex<State>) -> std::io::Result<(
     let reply = {
         let mut s = state.lock().unwrap();
         if s.drop_conn {
+            return Ok(());
+        }
+        if s.drop_next > 0 {
+            s.drop_next -= 1;
             return Ok(());
         }
         let authorized = auth == format!("Bearer {}", s.token);

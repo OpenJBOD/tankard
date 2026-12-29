@@ -264,6 +264,15 @@ fn agent(t: Duration, pin: Option<Pin>) -> ureq::Agent {
     }
 }
 
+/// True when the board closed the connection instead of answering.
+fn dropped(e: &ureq::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    matches!(e, ureq::Error::Io(e) if matches!(
+        e.kind(),
+        BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof
+    ))
+}
+
 impl Client {
     /// https needs a pin and trusts only that key; http needs `insecure_http`.
     pub fn new(base: &str, token: &str, tls: &TlsSection) -> Res<Client> {
@@ -304,12 +313,19 @@ impl Client {
             .map_err(|e| err(format!("{path}: {e}")))
     }
 
+    /// A dropped connection is tried once more. The board closes a connection
+    /// after 10 s without a request, which can cross with the next poll.
     fn get(&self, path: &str) -> Res<String> {
-        let r = self
-            .fast
-            .get(format!("{}{path}", self.base))
-            .header("Authorization", self.auth())
-            .call();
+        let call = || {
+            self.fast
+                .get(format!("{}{path}", self.base))
+                .header("Authorization", self.auth())
+                .call()
+        };
+        let r = match call() {
+            Err(e) if dropped(&e) => call(),
+            r => r,
+        };
         Self::done(&format!("GET {path}"), r)
     }
 

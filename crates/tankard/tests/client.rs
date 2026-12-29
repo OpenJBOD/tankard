@@ -442,3 +442,17 @@ fn a_long_error_body_is_bounded_and_on_one_line() {
     assert!(e.starts_with("GET /api/status: HTTP 400: line line"), "{e}");
     assert!(e.len() < 250 && !e.contains('\n'), "{e}");
 }
+
+#[test]
+fn a_dropped_read_is_tried_once_more_and_a_write_never() {
+    let m = Mock::start("secret").unwrap();
+    let c = c(&m);
+    m.drop_next(1);
+    c.status().unwrap();
+    m.drop_next(2);
+    c.status().unwrap_err();
+    c.status().unwrap();
+    m.drop_next(1);
+    c.set_beacon(true).unwrap_err();
+    assert!(m.writes().is_empty());
+}

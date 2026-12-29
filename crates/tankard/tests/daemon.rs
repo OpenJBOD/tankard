@@ -231,6 +231,10 @@ fn reboot_is_counted() {
     let mut d = Daemon::new("a", &cfg, client, iv).unwrap();
     let mut beats = 0;
     d.tick(Instant::now(), 100, &mut || beats += 1).unwrap();
+    assert_eq!(
+        beats, 5,
+        "one after status, device_info, settings, smartctl and temp"
+    );
     r.mock.reboot();
     d.tick(Instant::now(), 110, &mut || beats += 1).unwrap();
     let t = std::fs::read_to_string(r.prom_file()).unwrap();
@@ -239,7 +243,6 @@ fn reboot_is_counted() {
         Some("1"),
         "{t}"
     );
-    assert!(beats >= 2, "watchdog fed between steps");
     assert!(r.mock.writes().is_empty());
 }
 
@@ -333,15 +336,17 @@ fn slow_smartctl_holds_up_neither_ready_nor_watchdog() {
         .unwrap();
     let mut got = Vec::new();
     let mut buf = [0u8; 64];
-    // Two beats a round, so the third belongs to the second round.
-    while got.len() < 4 {
+    // Six beats in the first round, so the seventh belongs to the second.
+    while got.len() < 8 {
         let Ok(n) = rx.recv(&mut buf) else { break };
         got.push(String::from_utf8_lossy(&buf[..n]).into_owned());
     }
     let took = start.elapsed();
     let t = std::fs::read_to_string(r.prom_file()).unwrap_or_default();
     kill(d);
-    assert_eq!(got, ["READY=1", "WATCHDOG=1", "WATCHDOG=1", "WATCHDOG=1"]);
+    assert_eq!(got.len(), 8, "{got:?}");
+    assert_eq!(got[0], "READY=1");
+    assert!(got[1..].iter().all(|m| m == "WATCHDOG=1"), "{got:?}");
     assert!(took < Duration::from_secs(15), "took {took:?}");
     assert_eq!(series(&t, "tankard_up").as_deref(), Some("1"));
     assert_eq!(

@@ -2,7 +2,7 @@
 //! how the board differs, when a write is refused, and the speed the board's
 //! curve gives. Pure functions, no I/O.
 
-use crate::client::{Calibration, Temp};
+use crate::client::{Calibration, Temp, one_line};
 use crate::fan::Curve;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
@@ -211,7 +211,7 @@ fn as_toml(v: &Value) -> String {
             let p: Vec<_> = p.iter().map(|(t, p)| format!("[{t:?}, {p:?}]")).collect();
             format!("[{}]", p.join(", "))
         }
-        None => v.to_string(),
+        None => one_line(&v.to_string()),
     }
 }
 
@@ -241,7 +241,14 @@ pub fn changed_elsewhere(
     let show = |v: Option<&Value>| v.map_or("absent".to_owned(), as_toml);
     keys.into_iter()
         .filter(|k| !declared.contains_key(*k) && before.get(*k) != after.get(*k))
-        .map(|k| format!("{k}: {} -> {}", show(before.get(k)), show(after.get(k))))
+        .map(|k| {
+            format!(
+                "{}: {} -> {}",
+                one_line(k),
+                show(before.get(k)),
+                show(after.get(k))
+            )
+        })
         .collect()
 }
 

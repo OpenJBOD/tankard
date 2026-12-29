@@ -162,7 +162,9 @@ fn fan_diff(name: &str, c: &Client, want: &BoardFan) -> Result<u8, String> {
     .map(|k| {
         format!(
             "{k} {}",
-            board.get(k).map_or("absent".into(), |v| v.to_string())
+            board
+                .get(k)
+                .map_or("absent".into(), |v| client::one_line(&v.to_string()))
         )
     });
     let state = cal.as_ref().map_or("absent", |c| c.state.as_str());
@@ -355,7 +357,7 @@ pub fn fan_apply(
             f.pwm.percent,
             f.fan.rpm,
             now.get("fan_cal_max_rpm")
-                .map_or("unknown".into(), |v| v.to_string())
+                .map_or("unknown".into(), |v| client::one_line(&v.to_string()))
         ),
         Err(e) => eprintln!("<4>tankard: tank {name}: {e}"),
     }

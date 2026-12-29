@@ -44,12 +44,17 @@ fn board_text(resp: &mut ureq::http::Response<ureq::Body>) -> String {
     one_line(&said.unwrap_or(text))
 }
 
-/// Foreign text for a log line: at most 200 characters, no control characters.
+/// Foreign text for a terminal or a log line: at most 200 characters, no control characters.
 pub(crate) fn one_line(text: &str) -> String {
     text.chars()
         .take(200)
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect()
+}
+
+/// A board string that gets printed.
+fn clean<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    String::deserialize(d).map(|s| one_line(&s))
 }
 
 const FAST: Duration = Duration::from_secs(10);
@@ -80,6 +85,7 @@ pub struct StatusFan {
 
 #[derive(Debug, Deserialize, PartialEq)]
 pub struct StatusPower {
+    #[serde(deserialize_with = "clean")]
     pub state: String,
 }
 
@@ -130,6 +136,7 @@ pub struct Sensor {
 
 #[derive(Debug, Deserialize, PartialEq)]
 pub struct Temp {
+    #[serde(deserialize_with = "clean")]
     pub active_source: String,
     pub active_temperature: f64,
     pub ds18b20: Sensor,
@@ -160,12 +167,14 @@ pub struct FanTach {
 
 #[derive(Debug, Deserialize, PartialEq)]
 pub struct FanControl {
+    #[serde(deserialize_with = "clean")]
     pub mode: String,
     pub target_percent: u8,
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
 pub struct Calibration {
+    #[serde(deserialize_with = "clean")]
     pub state: String,
     pub progress_percent: u8,
 }
@@ -313,7 +322,7 @@ impl Client {
             .map_err(|e| err(format!("{path}: {e}")))
     }
 
-    /// A dropped connection is tried once more. The board closes a connection
+    /// A dropped connection is tried once more, so one read can take 20 s. The board closes a connection
     /// after 10 s without a request, which can cross with the next poll.
     fn get(&self, path: &str) -> Res<String> {
         let call = || {

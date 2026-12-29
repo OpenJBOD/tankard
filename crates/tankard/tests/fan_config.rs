@@ -360,6 +360,36 @@ fn another_writers_change_survives() {
     );
 }
 
+#[test]
+fn board_text_cannot_steer_the_terminal() {
+    let evil = "x\u{1b}[2J\u{9b}31m\u{7f}\ntank a: FORGED";
+    let r = rig(CURVE);
+    r.mock.set_calibration(evil);
+    r.mock.set_env("fan_pwm_base_hz", Some(json!(evil)));
+    let mut said = vec![r.run(&["fan", "diff"])];
+    r.mock.set_calibration("idle");
+    r.mock.set_temp_source(evil);
+    r.mock.set_power_state(evil);
+    said.push(r.run(&["temp"]));
+    said.push(r.run(&["status"]));
+    r.mock
+        .change_before_post(map(json!({evil: evil, "long": "y".repeat(100_000)})));
+    said.push(r.run(&["fan", "apply", "--yes"]));
+    for (i, (_, out, err)) in said.iter().enumerate() {
+        let all = format!("{out}{err}");
+        assert!(all.contains("FORGED"), "{i}: {all}");
+        assert!(
+            !all.chars().any(|c| c.is_control() && c != '\n'),
+            "{i}: {all:?}"
+        );
+        assert!(
+            all.lines().all(|l| !l.starts_with("tank a: FORGED")),
+            "{i}: {all}"
+        );
+        assert!(all.len() < 5000, "{i}: {}", all.len());
+    }
+}
+
 /// One POST, exit 1 and these words after `change`.
 fn fails_after(change: impl Fn(&Rig), says: &str) {
     let r = rig(&format!("{CURVE}\nfan_update_interval_ms = 2000"));

@@ -22,7 +22,7 @@ tankard_fan_target_percent{tank="shelf-a"} 42
 **Status: early, pre-releases only.** There are two ways to control the fan:
 
 - The CLI can [store a fan curve on the board](#the-boards-own-fan-curve), which the board then runs by itself. That has been tested on one real board with one fan.
-- The daemon can set the fan from the drive temperatures. By default it does not: in shadow mode it only exports the fan target. `fan.mode = "drive"` sets the fan, and is refused unless the board takes the fan back from a silent host; otherwise a daemon that dies would leave the fan stuck at its last speed. Tank `main` can do that ([#12](https://github.com/OpenJBOD/tank/pull/12)), but it is off by default and in no release yet. Drive mode has not turned a real fan yet.
+- The daemon can set the fan from the drive temperatures. By default it does not: in shadow mode it only exports the fan target. `fan.mode = "drive"` sets the fan, and is refused unless the board takes the fan back from a silent host; otherwise a daemon that dies would leave the fan stuck at its last speed. Tank `main` can do that ([#12](https://github.com/OpenJBOD/tank/pull/12)), but it is off by default and in no release yet. Drive mode has turned one real fan on one board, from 10% to 40% and back, on a development build of Tank and with made-up drive temperatures; not yet a full shelf.
 
 In drive mode, after a drive is pulled while the shelf is on, the fan holds 100% until the drive is back, the shelf is power cycled or the daemon restarts. `fan apply` refuses while external fan control is on, so store `fan_external_timeout_s` with it before you turn that on. [DESIGN.md](DESIGN.md) has all the conditions.
 

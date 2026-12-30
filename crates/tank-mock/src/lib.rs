@@ -1,6 +1,7 @@
 //! Stateful mock of the Tank HTTP API for tests: bearer auth, power, the
-//! `environment` block, calibration state, probes, duty and uptime. Every request is logged. Faults are
-//! injected with methods (`reboot`, `set_fail500`, `set_drop`, `set_save_fail`, ...).
+//! `environment` block, calibration state, probes, duty, uptime and external-control
+//! expiry. Every request is logged. Faults are injected with methods (`reboot`,
+//! `set_fail500`, `set_fan_set_fail`, `set_drop`, `set_save_fail`, ...).
 //! Plain HTTP, or HTTPS with a caller-supplied rustls server config.
 
 use serde_json::{Map, Value, json};
@@ -88,6 +89,8 @@ struct State {
     power_state: Option<String>,
     beacon: bool,
     duty_percent: u8,
+    /// Last successful fan set since boot, for `fan_external_timeout_s`.
+    fan_set_at: Option<Instant>,
     board_temp: f64,
     /// Overrides the `active_source` the probes and settings give.
     temp_source: Option<String>,
@@ -105,6 +108,7 @@ struct State {
     info_fail500: bool,
     temp_fail500: bool,
     settings_fail500: bool,
+    fan_set_fail: Option<u16>,
     calibration: String,
     calibration_fail500: bool,
     before_post: Map<String, Value>,
@@ -201,6 +205,7 @@ impl Mock {
             power_state: None,
             beacon: false,
             duty_percent: 25,
+            fan_set_at: None,
             board_temp: 31.5,
             temp_source: None,
             onboard_valid: true,
@@ -226,6 +231,7 @@ impl Mock {
             info_fail500: false,
             temp_fail500: false,
             settings_fail500: false,
+            fan_set_fail: None,
             calibration: "idle".to_owned(),
             calibration_fail500: false,
             before_post: Map::new(),
@@ -379,7 +385,12 @@ impl Mock {
         self.st().settings_fail500 = on;
     }
 
-    /// `state` of `GET /api/fan/calibrate`.
+    /// Answer `POST /api/fan/set` with this code and an error status.
+    pub fn set_fan_set_fail(&self, code: Option<u16>) {
+        self.st().fan_set_fail = code;
+    }
+
+    /// `state` of `GET /api/fan/calibrate`; "running" also shows in `/api/fan`.
     pub fn set_calibration(&self, state: &str) {
         self.st().calibration = state.to_owned();
     }
@@ -432,6 +443,7 @@ impl Mock {
         s.boot = Instant::now();
         s.uptime_base_ms = 0;
         s.duty_percent = 25;
+        s.fan_set_at = None;
     }
 
     pub fn set_tach_valid(&self, on: bool) {
@@ -593,8 +605,37 @@ fn external(s: &State) -> bool {
         .unwrap_or(false)
 }
 
+/// A nonzero `fan_external_timeout_s` with no fan set inside it: the board's
+/// own curve has taken over.
+fn expired(s: &State) -> bool {
+    let secs = s
+        .environment
+        .get("fan_external_timeout_s")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    secs > 0
+        && s.fan_set_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(secs))
+}
+
+fn control_mode(s: &State) -> &'static str {
+    if s.calibration == "running" {
+        "calibrating"
+    } else if external(s) && expired(s) {
+        "external-expired"
+    } else if external(s) {
+        "external"
+    } else {
+        "auto"
+    }
+}
+
 fn shown_duty(s: &State) -> u8 {
-    if external(s) { s.duty_percent } else { 40 }
+    if external(s) && !expired(s) {
+        s.duty_percent
+    } else {
+        40
+    }
 }
 
 /// The probe the fan loop uses and its reading: the chosen one, else the other
@@ -874,9 +915,13 @@ fn route(
                     "tach_valid": s.tach_valid, "fault": !s.tach_valid, "stall": !s.tach_valid,
                     "spin_fail": false, "drive_fail": false, "watchdog": false, "status_reg": 0},
                 "tach": {"pulses_per_rev": 2, "edges": 5, "edges_auto": true, "range": 1, "min_rpm": 500},
-                "control": {"mode": if external(s) { "external" } else { "auto" }, "target_percent": 40, "min_drive_percent": 0},
+                "control": {"mode": control_mode(s), "target_percent": 40, "min_drive_percent": 0},
                 "initialized": true
             }),
+        ),
+        ("POST", "/api/fan/set") if s.fan_set_fail.is_some() => js(
+            s.fan_set_fail.unwrap_or(500),
+            json!({"status": "fan_set_error", "error": "Failed to set fan speed"}),
         ),
         ("POST", "/api/fan/set") => {
             let pct = match (form_field(body, "duty"), form_field(body, "percent")) {
@@ -891,6 +936,7 @@ fn route(
                 return bad();
             };
             s.admin.push(Admin::FanSet { percent: pct });
+            s.fan_set_at = Some(Instant::now());
             if external(s) {
                 s.duty_percent = pct.min(100);
             }

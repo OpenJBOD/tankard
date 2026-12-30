@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+- `fan.mode = "drive"` (default `shadow`): posts the fan target each tick while the board advertises `fan_external_timeout_s`, has external control on, a stored calibration and no calibration running; `tankard_fan_driving` shows whether it took. `tankard_fan_held_without_timeout` is 1 when external control is on and the board will not end it by itself. `contrib/alerts.yml` has a rule for each.
+- Drive mode was tested on one real board with one fan, 10% to 40% and back, on a development build of Tank and with made-up drive temperatures: when tankard was killed at 20%, the board returned to its own 10% within its 30 s timeout. Not yet on a full shelf.
+- fix: the board's minimum drive and calibrated minimum spin are part of the floor; in drive mode a missing one gives 100%.
+
 ## 0.1.0-rc.3 - 2026-12-29
 The CLI can read, compare and set the fan curve that the board runs on its own. The daemon is still in shadow mode: it never sets the fan. `fan apply` was tested on one real board with one fan, 10% to 20% and back, on a development build of Tank; not yet on a full shelf.
 

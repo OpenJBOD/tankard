@@ -57,7 +57,8 @@ fn clean<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     String::deserialize(d).map(|s| one_line(&s))
 }
 
-const FAST: Duration = Duration::from_secs(10);
+/// For one try of a request. A read gets two tries, a write one.
+pub const FAST: Duration = Duration::from_secs(10);
 const SLOW: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -441,7 +442,7 @@ impl Client {
     }
     /// One POST, never retried. The board keeps every key that is not sent.
     ///
-    /// The `compile_fail` test on [`Reader`] is this call on the other type:
+    /// The `compile_fail` tests on [`Reader`] and [`FanWriter`] are this call on the other types:
     ///
     /// ```no_run
     /// let c = tankard::client::Client::new("http://x", "t", &tankard::config::TlsSection::http()).unwrap();
@@ -567,6 +568,41 @@ impl Reader {
 
     pub fn fan(&self) -> Res<Fan> {
         self.0.fan()
+    }
+
+    pub fn calibration(&self) -> Res<Calibration> {
+        self.0.calibration()
+    }
+}
+
+/// The daemon's only write path, used in drive mode: `fan_set` and nothing else.
+///
+/// ```compile_fail,E0599
+/// let w = tankard::client::FanWriter::new("http://x", "t", &tankard::config::TlsSection::http()).unwrap();
+/// w.set_power(true);
+/// ```
+///
+/// ```compile_fail,E0599
+/// let w = tankard::client::FanWriter::new("http://x", "t", &tankard::config::TlsSection::http()).unwrap();
+/// w.patch_environment(&tankard::client::EnvironmentPatch::ExternalOff);
+/// ```
+pub struct FanWriter(Client);
+
+impl FanWriter {
+    pub fn new(base: &str, token: &str, tls: &TlsSection) -> Res<FanWriter> {
+        Client::new(base, token, tls).map(FanWriter)
+    }
+
+    /// Ok only when the board says it took the value.
+    pub fn fan_set(&self, percent: u8) -> Res<()> {
+        let status = self.0.fan_set(percent)?.status;
+        if status != "fan_set_success" {
+            return Err(err(format!(
+                "POST /api/fan/set: status {:?}",
+                one_line(&status)
+            )));
+        }
+        Ok(())
     }
 }
 

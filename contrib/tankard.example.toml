@@ -50,6 +50,9 @@ devices = ["/dev/disk/by-id/ata-*"]
 
 # tankard's own curve over drive temperatures, for the fan target it exports.
 [fan]
+# "shadow" computes the target only. "drive" sends it to the board, and stays in shadow unless
+# the board reports fan_external_timeout_s of 30 to 300, external fan control and a calibration.
+# mode = "shadow"
 curve = [[30.0, 25.0], [40.0, 45.0], [50.0, 70.0], [55.0, 100.0]]   # [celsius, percent]; must end at 100
 min_percent = 20
 hysteresis_c = 2.0              # downward deadband

@@ -50,3 +50,17 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "smartctl cannot read {{ $labels.device }} on {{ $labels.tank }}"
+      - alert: FanNotDriving
+        expr: tankard_fan_driving == 0 and on (tank) openjbod_powered == 1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "fan drive mode is configured but not driving on {{ $labels.tank }}"
+      # Drive mode only: tankard has stopped setting the fan and the board has not taken it back.
+      - alert: FanHeldWithoutTimeout
+        expr: tankard_fan_held_without_timeout == 1
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "the fan on {{ $labels.tank }} can stay at an old duty"
+          description: "External fan control is on with no timeout of 300 s or less, and tankard does not set the fan. Set fan_external_timeout_s to 30 to 300, or run tankard fan release."

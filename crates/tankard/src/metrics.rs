@@ -7,7 +7,7 @@ use crate::smart::Reading;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-/// What the fan loop concluded this round (shadow: nothing was written).
+/// What the fan loop concluded this round.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FanShadow {
     /// Per-drive input in Celsius (standby shown as the cool value); unknown
@@ -27,6 +27,11 @@ pub struct Snapshot<'a> {
     pub fan: &'a FanShadow,
     /// Uptime regressions seen since tankard started.
     pub reboots_seen: u64,
+    /// `None` in shadow mode; else whether the board took this round's target.
+    pub driving: Option<bool>,
+    /// Drive mode, once the settings were read: external control is on and the
+    /// board will not end it by itself soon.
+    pub held_without_timeout: Option<bool>,
 }
 
 fn esc(v: &str) -> String {
@@ -172,7 +177,7 @@ pub fn render(tank: &str, now: u64, snap: &Snapshot) -> String {
     );
     o.gauge(
         "tankard_fan_target_percent",
-        "Duty the fan loop computes. Shadow mode: never written to the board.",
+        "Duty the fan loop computes. Written to the board only with fan.mode = drive.",
         f.target_percent,
     );
     o.family(
@@ -181,6 +186,20 @@ pub fn render(tank: &str, now: u64, snap: &Snapshot) -> String {
         "Fan loop mode.",
         &[(format!(",mode=\"{}\"", f.mode), "1".into())],
     );
+    if let Some(v) = snap.driving {
+        o.gauge(
+            "tankard_fan_driving",
+            "1 when the board took this round's computed target; only with fan.mode = drive.",
+            u8::from(v),
+        );
+    }
+    if let Some(v) = snap.held_without_timeout {
+        o.gauge(
+            "tankard_fan_held_without_timeout",
+            "1 when external control is on with no timeout of 300 s or less, so the fan can stay at an old duty; only with fan.mode = drive.",
+            u8::from(v),
+        );
+    }
     o.family(
         "tankard_board_reboots_seen_total",
         "counter",
@@ -232,6 +251,8 @@ mod tests {
             drives: &[],
             fan: &DUMMY,
             reboots_seen: 0,
+            driving: None,
+            held_without_timeout: None,
         }
     }
 
@@ -277,6 +298,8 @@ mod tests {
                     drives: &[],
                     fan: &DUMMY,
                     reboots_seen: 0,
+                    driving: None,
+                    held_without_timeout: None,
                 },
             )
         };
@@ -305,6 +328,8 @@ mod tests {
                 drives: &drives,
                 fan: &DUMMY,
                 reboots_seen: 0,
+                driving: None,
+                held_without_timeout: None,
             },
         );
         assert!(out.contains("device=\"a\\\"b\""));

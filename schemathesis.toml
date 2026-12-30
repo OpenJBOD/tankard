@@ -1,0 +1,6 @@
+# Read by `just contract`. The spec documents a JSON 500 from this one call for a
+# fan_external_timeout_s over 86400, and the tester sends one on purpose. The other
+# checks still hold that reply to the spec.
+[[operations]]
+include-name = "POST /api/settings"
+checks.not_a_server_error.expected-statuses = ["2xx", "4xx", 500]

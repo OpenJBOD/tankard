@@ -1,4 +1,4 @@
-//! Shadow fan controller: pure functions, no I/O. Any unknown input gives 100.
+//! Fan controller: pure functions, no I/O. Any unknown input gives 100.
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Curve(Vec<(f64, f64)>);
@@ -87,6 +87,11 @@ impl Controller {
 
     pub fn curve(&self) -> &Curve {
         &self.curve
+    }
+
+    /// The duty the fan really has. The next step's drop is measured from it.
+    pub fn running_at(&mut self, percent: u8) {
+        self.last_target = Some(percent);
     }
 
     pub fn step(&mut self, input: Option<f64>, tank_floor: Option<f64>) -> u8 {

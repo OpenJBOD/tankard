@@ -45,12 +45,18 @@ tankard_drive_read_ok{tank="shelf-a",device="ata-D3"} 0
 # TYPE tankard_fan_input_celsius gauge
 tankard_fan_input_celsius{tank="shelf-a",device="ata-D1"} 34
 tankard_fan_input_celsius{tank="shelf-a",device="ata-D2"} 30
-# HELP tankard_fan_target_percent Duty the fan loop computes. Shadow mode: never written to the board.
+# HELP tankard_fan_target_percent Duty the fan loop computes. Written to the board only with fan.mode = drive.
 # TYPE tankard_fan_target_percent gauge
 tankard_fan_target_percent{tank="shelf-a"} 42
 # HELP tankard_fan_mode Fan loop mode.
 # TYPE tankard_fan_mode gauge
-tankard_fan_mode{tank="shelf-a",mode="shadow"} 1
+tankard_fan_mode{tank="shelf-a",mode="drive"} 1
+# HELP tankard_fan_driving 1 when the board took this round's computed target; only with fan.mode = drive.
+# TYPE tankard_fan_driving gauge
+tankard_fan_driving{tank="shelf-a"} 1
+# HELP tankard_fan_held_without_timeout 1 when external control is on with no timeout of 300 s or less, so the fan can stay at an old duty; only with fan.mode = drive.
+# TYPE tankard_fan_held_without_timeout gauge
+tankard_fan_held_without_timeout{tank="shelf-a"} 0
 # HELP tankard_board_reboots_seen_total Board reboots seen (uptime went backwards) since tankard started.
 # TYPE tankard_board_reboots_seen_total counter
 tankard_board_reboots_seen_total{tank="shelf-a"} 1

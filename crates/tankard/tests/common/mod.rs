@@ -282,6 +282,13 @@ impl Drop for Running {
     }
 }
 
+/// Stop the daemon and return what it logged.
+pub fn logged(mut d: Child) -> String {
+    let _ = d.kill();
+    let o = d.wait_with_output().unwrap();
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
 pub fn kill(mut c: Child) {
     let _ = c.kill();
     let _ = c.wait();

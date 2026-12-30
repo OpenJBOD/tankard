@@ -19,7 +19,12 @@ tankard_fan_target_percent{tank="shelf-a"} 42
 ...
 ```
 
-**Status: early, pre-releases only.** The CLI can [store a fan curve on the board](#the-boards-own-fan-curve), which the board then runs by itself; that has been tested on one real board with one fan. The daemon is in shadow mode: it exports the fan target but never sets the fan. If it did, a daemon that dies would leave the fan stuck at its last speed on Tank v1.0.0-rc. Tank `main` can take the fan back after a timeout ([#12](https://github.com/OpenJBOD/tank/pull/12)), but that is off by default and in no release yet.
+**Status: early, pre-releases only.** There are two ways to control the fan:
+
+- The CLI can [store a fan curve on the board](#the-boards-own-fan-curve), which the board then runs by itself. That has been tested on one real board with one fan.
+- The daemon can set the fan from the drive temperatures. By default it does not: in shadow mode it only exports the fan target. `fan.mode = "drive"` sets the fan, and is refused unless the board takes the fan back from a silent host; otherwise a daemon that dies would leave the fan stuck at its last speed. Tank `main` can do that ([#12](https://github.com/OpenJBOD/tank/pull/12)), but it is off by default and in no release yet. Drive mode has turned one real fan on one board, from 10% to 40% and back, on a development build of Tank and with made-up drive temperatures; not yet a full shelf.
+
+In drive mode, after a drive is pulled while the shelf is on, the fan holds 100% until the drive is back, the shelf is power cycled or the daemon restarts. `fan apply` refuses while external fan control is on, so store `fan_external_timeout_s` with it before you turn that on. [DESIGN.md](DESIGN.md) has all the conditions.
 
 ## Requirements
 
@@ -32,7 +37,7 @@ tankard_fan_target_percent{tank="shelf-a"} 42
 | Tank firmware | Works |
 |---|---|
 | `main`, checked at `5a8ec11` | yes |
-| v1.0.0-rc | yes, without fan mode, board target and tach validity |
+| v1.0.0-rc | shadow mode only, without fan mode, board target and tach validity |
 | v0.9.9 and older, MicroPython | no, they have no API tokens |
 
 v1.0.0-rc and `main` both call themselves 1.0.0; the `build` label of `openjbod_info` tells them apart. Both have a bug that can hang the board right after a reboot until power is cut; the fix is proposed in [#20](https://github.com/OpenJBOD/tank/pull/20).
@@ -160,11 +165,11 @@ With nothing declared, `fan diff` prints the settings the board has now, ready t
 - the chosen probe gives no reading;
 - the firmware lacks a declared key. v1.0.0-rc is always refused, because it has no calibration.
 
-To take the fan back from a host, first stop whatever sets it, a tankard daemon in drive mode (not in this release) included. Then run `fan release`, then `fan apply`. A daemon that is still running may answer the release with full speed.
+To take the fan back from a host, first stop whatever sets it, a tankard daemon in drive mode included. Then run `fan release`, then `fan apply`. A daemon that is still running may answer the release with full speed.
 
 ## More
 
-- [contrib/alerts.yml](contrib/alerts.yml): Prometheus rules for a board that does not answer, a stopped daemon or failed scrape, a stopped or faulty fan, and an unreadable fan controller or drive.
+- [contrib/alerts.yml](contrib/alerts.yml): Prometheus rules for a board that does not answer, a stopped daemon or failed scrape, a stopped or faulty fan, an unreadable fan controller or drive, a drive mode that is not driving, and a fan that can stay at an old duty.
 - [contrib/alerts-absent.yml](contrib/alerts-absent.yml): a rule for a board that never reported. Copy it once per board and set the name.
 - [contrib/tankard.example.toml](contrib/tankard.example.toml): every config key.
 - [DESIGN.md](DESIGN.md): architecture and decisions.

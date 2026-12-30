@@ -2,7 +2,7 @@
 #![cfg(unix)]
 
 mod common;
-use common::{Rig, kill, series};
+use common::{Rig, kill, logged, series};
 use std::os::unix::net::UnixDatagram;
 use std::time::{Duration, Instant};
 use tankard::{
@@ -232,8 +232,8 @@ fn reboot_is_counted() {
     let mut beats = 0;
     d.tick(Instant::now(), 100, &mut || beats += 1).unwrap();
     assert_eq!(
-        beats, 5,
-        "one after status, device_info, settings, smartctl and temp"
+        beats, 6,
+        "one after status, device_info, settings, smartctl, temp and fan"
     );
     r.mock.reboot();
     d.tick(Instant::now(), 110, &mut || beats += 1).unwrap();
@@ -336,15 +336,15 @@ fn slow_smartctl_holds_up_neither_ready_nor_watchdog() {
         .unwrap();
     let mut got = Vec::new();
     let mut buf = [0u8; 64];
-    // Six beats in the first round, so the seventh belongs to the second.
-    while got.len() < 8 {
+    // Seven beats in the first round, so the eighth belongs to the second.
+    while got.len() < 9 {
         let Ok(n) = rx.recv(&mut buf) else { break };
         got.push(String::from_utf8_lossy(&buf[..n]).into_owned());
     }
     let took = start.elapsed();
     let t = std::fs::read_to_string(r.prom_file()).unwrap_or_default();
     kill(d);
-    assert_eq!(got.len(), 8, "{got:?}");
+    assert_eq!(got.len(), 9, "{got:?}");
     assert_eq!(got[0], "READY=1");
     assert!(got[1..].iter().all(|m| m == "WATCHDOG=1"), "{got:?}");
     assert!(took < Duration::from_secs(15), "took {took:?}");
@@ -438,13 +438,6 @@ fn a_round_from_before_a_power_off_is_dropped() {
     );
 }
 
-/// Stop the daemon and return what it logged.
-fn logged(mut d: std::process::Child) -> String {
-    let _ = d.kill();
-    let o = d.wait_with_output().unwrap();
-    String::from_utf8_lossy(&o.stderr).into_owned()
-}
-
 #[test]
 fn v1_0_0_rc_has_fan_gauges_without_tach_valid() {
     let opts = tank_mock::Options {
@@ -458,6 +451,10 @@ fn v1_0_0_rc_has_fan_gauges_without_tach_valid() {
     let log = logged(d);
     assert_eq!(series(&t, "openjbod_fan_valid").as_deref(), Some("1"));
     assert_eq!(series(&t, "openjbod_fan_rpm").as_deref(), Some("1200"));
+    assert_eq!(
+        series(&t, "tankard_fan_target_percent").as_deref(),
+        Some("42")
+    );
     assert!(!t.contains("openjbod_fan_tach_valid"), "{t}");
     assert!(t.contains("build=\"1.0.0 (9091a1e)\""), "{t}");
     assert!(!log.contains("read failed"), "{log}");

@@ -1,9 +1,10 @@
 //! Typed Tank API client. Bearer token only, no cookies. Types ignore unknown
-//! fields; the settings `environment` block keeps them so a write echoes what it read.
+//! fields. A settings write names only the keys it changes; the board keeps the rest.
 
+use crate::board_fan::BoardFan;
 use crate::config::TlsSection;
 use crate::pin::{Pin, PinConnector};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::io::Read;
 use std::time::Duration;
@@ -43,7 +44,7 @@ fn board_text(resp: &mut ureq::http::Response<ureq::Body>) -> String {
     one_line(&said.unwrap_or(text))
 }
 
-/// Foreign text for a log line: at most 200 characters, no control characters.
+/// Foreign text for a terminal or a log line: at most 200 characters, no control characters.
 pub(crate) fn one_line(text: &str) -> String {
     text.chars()
         .take(200)
@@ -51,7 +52,13 @@ pub(crate) fn one_line(text: &str) -> String {
         .collect()
 }
 
-const FAST: Duration = Duration::from_secs(10);
+/// A board string that gets printed.
+fn clean<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    String::deserialize(d).map(|s| one_line(&s))
+}
+
+/// For one try of a request. A read gets two tries, a write one.
+pub const FAST: Duration = Duration::from_secs(10);
 const SLOW: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -79,6 +86,7 @@ pub struct StatusFan {
 
 #[derive(Debug, Deserialize, PartialEq)]
 pub struct StatusPower {
+    #[serde(deserialize_with = "clean")]
     pub state: String,
 }
 
@@ -129,6 +137,7 @@ pub struct Sensor {
 
 #[derive(Debug, Deserialize, PartialEq)]
 pub struct Temp {
+    #[serde(deserialize_with = "clean")]
     pub active_source: String,
     pub active_temperature: f64,
     pub ds18b20: Sensor,
@@ -159,12 +168,14 @@ pub struct FanTach {
 
 #[derive(Debug, Deserialize, PartialEq)]
 pub struct FanControl {
+    #[serde(deserialize_with = "clean")]
     pub mode: String,
     pub target_percent: u8,
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
 pub struct Calibration {
+    #[serde(deserialize_with = "clean")]
     pub state: String,
     pub progress_percent: u8,
 }
@@ -192,13 +203,13 @@ impl std::fmt::Debug for NewToken {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct CurvePoint {
     pub temperature: f64,
     pub fan_percent: u8,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Environment {
     pub use_external_fan_control: bool,
     pub fan_curve: Vec<CurvePoint>,
@@ -206,11 +217,19 @@ pub struct Environment {
     pub other: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Settings {
     pub environment: Environment,
     #[serde(flatten)]
     pub rest: Map<String, Value>,
+}
+
+/// Every settings write there is. No other key and no other block can be sent.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EnvironmentPatch {
+    Fan(BoardFan),
+    /// `use_external_fan_control = false`; there is no way to turn it on.
+    ExternalOff,
 }
 
 impl Environment {
@@ -255,6 +274,15 @@ fn agent(t: Duration, pin: Option<Pin>) -> ureq::Agent {
     }
 }
 
+/// True when the board closed the connection instead of answering.
+fn dropped(e: &ureq::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, UnexpectedEof};
+    matches!(e, ureq::Error::Io(e) if matches!(
+        e.kind(),
+        BrokenPipe | ConnectionAborted | ConnectionReset | UnexpectedEof
+    ))
+}
+
 impl Client {
     /// https needs a pin and trusts only that key; http needs `insecure_http`.
     pub fn new(base: &str, token: &str, tls: &TlsSection) -> Res<Client> {
@@ -295,12 +323,19 @@ impl Client {
             .map_err(|e| err(format!("{path}: {e}")))
     }
 
+    /// A dropped connection is tried once more, so one read can take 20 s. The board closes a connection
+    /// after 10 s without a request, which can cross with the next poll.
     fn get(&self, path: &str) -> Res<String> {
-        let r = self
-            .fast
-            .get(format!("{}{path}", self.base))
-            .header("Authorization", self.auth())
-            .call();
+        let call = || {
+            self.fast
+                .get(format!("{}{path}", self.base))
+                .header("Authorization", self.auth())
+                .call()
+        };
+        let r = match call() {
+            Err(e) if dropped(&e) => call(),
+            r => r,
+        };
         Self::done(&format!("GET {path}"), r)
     }
 
@@ -355,6 +390,14 @@ impl Client {
     pub fn settings(&self) -> Res<Settings> {
         self.get_json("/api/settings")
     }
+    /// The `environment` block as the board sends it, whatever its keys.
+    pub fn environment(&self) -> Res<Map<String, Value>> {
+        #[derive(Deserialize)]
+        struct Raw {
+            environment: Map<String, Value>,
+        }
+        self.get_json("/api/settings").map(|r: Raw| r.environment)
+    }
     pub fn tokens(&self) -> Res<Vec<TokenMeta>> {
         self.get_json("/api/tokens")
     }
@@ -397,7 +440,21 @@ impl Client {
     pub fn fan_calibrate(&self, action: &str) -> Res<StatusReply> {
         self.post_form("/api/fan/calibrate", &format!("action={action}"))
     }
-    pub fn post_environment(&self, env: &Environment) -> Res<()> {
+    /// One POST, never retried. The board keeps every key that is not sent.
+    ///
+    /// The `compile_fail` tests on [`Reader`] and [`FanWriter`] are this call on the other types:
+    ///
+    /// ```no_run
+    /// let c = tankard::client::Client::new("http://x", "t", &tankard::config::TlsSection::http()).unwrap();
+    /// c.patch_environment(&tankard::client::EnvironmentPatch::ExternalOff);
+    /// ```
+    pub fn patch_environment(&self, patch: &EnvironmentPatch) -> Res<()> {
+        let env = match patch {
+            EnvironmentPatch::Fan(fan) => Value::Object(fan.declared()),
+            EnvironmentPatch::ExternalOff => {
+                serde_json::json!({ "use_external_fan_control": false })
+            }
+        };
         self.post_json::<StatusReply>("/api/settings", &serde_json::json!({ "environment": env }))
             .map(|_| ())
     }
@@ -462,15 +519,12 @@ impl Client {
         .map(|_| ())
     }
 
-    /// Idempotent. Posts the whole `environment` block (a partial post would
-    /// clobber other fields); true when it changed something.
+    /// Idempotent, confirmed by reading back; true when it changed something.
     pub fn fan_release(&self) -> Res<bool> {
-        let mut env = self.settings()?.environment;
-        if !env.use_external_fan_control {
+        if !self.settings()?.environment.use_external_fan_control {
             return Ok(false);
         }
-        env.use_external_fan_control = false;
-        self.post_environment(&env)?;
+        self.patch_environment(&EnvironmentPatch::ExternalOff)?;
         if self.settings()?.environment.use_external_fan_control {
             return Err(err("fan release did not take effect".into()));
         }
@@ -483,6 +537,11 @@ impl Client {
 /// ```compile_fail,E0599
 /// let r = tankard::client::Reader::new("http://x", "t", &tankard::config::TlsSection::http()).unwrap();
 /// r.set_power(true);
+/// ```
+///
+/// ```compile_fail,E0599
+/// let r = tankard::client::Reader::new("http://x", "t", &tankard::config::TlsSection::http()).unwrap();
+/// r.patch_environment(&tankard::client::EnvironmentPatch::ExternalOff);
 /// ```
 pub struct Reader(Client);
 
@@ -525,7 +584,7 @@ impl Reader {
 ///
 /// ```compile_fail,E0599
 /// let w = tankard::client::FanWriter::new("http://x", "t", &tankard::config::TlsSection::http()).unwrap();
-/// w.post_environment(todo!());
+/// w.patch_environment(&tankard::client::EnvironmentPatch::ExternalOff);
 /// ```
 pub struct FanWriter(Client);
 
@@ -538,7 +597,10 @@ impl FanWriter {
     pub fn fan_set(&self, percent: u8) -> Res<()> {
         let status = self.0.fan_set(percent)?.status;
         if status != "fan_set_success" {
-            return Err(err(format!("POST /api/fan/set: status {status:?}")));
+            return Err(err(format!(
+                "POST /api/fan/set: status {:?}",
+                one_line(&status)
+            )));
         }
         Ok(())
     }

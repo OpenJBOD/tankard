@@ -1,6 +1,7 @@
 //! Per-instance TOML config. Keys that guard hardware or data are required;
 //! unknown keys are errors.
 
+use crate::board_fan::BoardFan;
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,9 @@ pub struct Config {
 pub struct TankSection {
     /// Board base URL, for example `https://192.0.2.10`. Host must be an IP literal.
     pub url: String,
+    /// Settings stored on the board. Only `fan apply` writes them.
+    #[serde(default)]
+    pub environment: BoardFan,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -203,6 +207,10 @@ impl Config {
 
     fn validate(&self) -> Result<(), ConfigError> {
         self.tls.check(&self.tank.url)?;
+        self.tank
+            .environment
+            .check()
+            .map_err(|e| ConfigError(format!("tank.environment: {e}")))?;
         self.metrics.check()?;
         if let Some(g) = &self.power.off_guard {
             if g.is_empty() || g[0].is_empty() {

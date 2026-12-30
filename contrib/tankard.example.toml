@@ -7,6 +7,18 @@
 # Give the board a DHCP reservation so this address stays put.
 url = "https://192.0.2.10"
 
+# The board's own fan settings, stored on the board under the firmware's names. Only
+# `tankard fan apply` writes them, and the fan changes speed at once with no ramp;
+# `tankard fan diff` compares. The board runs this curve by itself, over its own probe
+# and not the drives. A key left out is not compared or written.
+# [tank.environment]
+# fan_curve = [[25.0, 30.0], [35.0, 40.0], [40.0, 55.0], [45.0, 75.0], [50.0, 100.0]]   # five points; whole percents from 1, ending at 100
+# fan_hysteresis_percent = 5     # 0 to 50; the curve must start above it
+# fan_update_interval_ms = 5000  # 1000 to 60000
+# primary_temp_source = 0        # 0 onboard probe, 1 header probe
+# fan_external_timeout_s = 60    # 30 to 300; needs Tank main, and matters only while a host sets the fan.
+#                                # Stop a drive-mode daemon before `tankard fan release`.
+
 [tls]
 # The pin changes when the board is reflashed or gets a new cert. Stock firmware
 # images share one key, so upload a per-board cert for a pin that identifies the board.
@@ -36,6 +48,7 @@ devices = ["/dev/disk/by-id/ata-*"]
 # smartctl = "/usr/sbin/smartctl"
 # timeout_secs = 15            # 1 to 30
 
+# tankard's own curve over drive temperatures, for the fan target it exports.
 [fan]
 # "shadow" computes the target only. "drive" sends it to the board, and stays in shadow unless
 # the board reports fan_external_timeout_s of 30 to 300, external fan control and a calibration.

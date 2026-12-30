@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use tank_mock::Admin;
 use tankard::{
-    client::{FanWriter, Reader},
+    client::{FAST, FanWriter, Reader},
     config::{Config, TlsSection},
     daemon::{Daemon, Intervals},
 };
@@ -192,6 +192,49 @@ fn drive_posts_every_tick_and_nothing_else() {
             .all(|w| w.method == "POST" && w.path == "/api/fan/set")
     );
     assert_eq!(r.mock.environment(), before);
+}
+
+#[test]
+fn drive_mode_feeds_the_watchdog_after_every_request() {
+    let r = capable();
+    let cfg = load(&r, Some("drive"));
+    let mut d = daemon(&r, &cfg);
+    // The first tick also reads device_info, and so does the one after a reboot.
+    for reboot in [false, false, true] {
+        if reboot {
+            r.mock.reboot();
+        }
+        let mut seen = r.mock.log().len();
+        let mut beat = || {
+            let log = r.mock.log();
+            let since: Vec<_> = log[seen..].iter().map(|l| &l.path).collect();
+            assert!(since.len() <= 1, "no beat between {since:?}");
+            seen = log.len();
+        };
+        d.tick(Instant::now(), 100, &mut beat).unwrap();
+        assert_eq!(seen, r.mock.log().len(), "no beat after the last request");
+    }
+    assert_eq!(sets(&r).len(), 3);
+
+    // The longest silence is the wait for the next poll, then a read tried twice.
+    let unit = include_str!("../../../contrib/systemd/tankard@.service");
+    let watchdog = unit
+        .lines()
+        .find_map(|l| l.strip_prefix("WatchdogSec="))
+        .unwrap();
+    let watchdog = Duration::from_secs(watchdog.parse().unwrap());
+    assert!(Intervals::default().board + 2 * FAST < watchdog);
+}
+
+#[test]
+fn a_dropped_fan_post_is_never_sent_again() {
+    let r = capable();
+    let writer = FanWriter::new(&r.mock.url(), "tok-a", &TlsSection::http()).unwrap();
+    r.mock.drop_next(1);
+    writer.fan_set(60).unwrap_err();
+    assert!(r.mock.writes().is_empty(), "{:?}", r.mock.writes());
+    writer.fan_set(60).unwrap();
+    assert_eq!(sets(&r), [60]);
 }
 
 #[test]

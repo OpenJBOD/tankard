@@ -1,7 +1,12 @@
-//! Command line. Exit codes: 0 ok, 1 error, 2 usage, 3 power-off refused, 4 wait timed out.
+//! Command line. Exit codes: 0 ok, 1 error, 2 usage, 3 refused with nothing
+//! sent (`power off`, `fan apply`), 4 wait timed out, 5 `fan diff` found a difference.
 
-use crate::{client::Client, config, daemon, guard};
+use crate::board_fan::{self, BoardFan};
+use crate::client::{Calibration, Client, EnvironmentPatch};
+use crate::{client, config, daemon, guard};
 use clap::{Parser, Subcommand};
+use serde_json::{Map, Value};
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -31,7 +36,7 @@ pub enum Cmd {
     Status,
     /// Print temperatures.
     Temp,
-    /// Print fan state, or release external fan control.
+    /// Print fan state, compare or apply the board's own fan settings, or release external fan control.
     Fan {
         #[command(subcommand)]
         action: Option<FanAction>,
@@ -55,6 +60,14 @@ pub enum Cmd {
 
 #[derive(Debug, Subcommand)]
 pub enum FanAction {
+    /// Show how the board differs from [tank.environment]. With nothing declared, show the board's settings as config text. Never writes. Exit 5 when it differs.
+    Diff,
+    /// Write what differs from [tank.environment] to the board, after asking, and read it back. The speed changes at once.
+    Apply {
+        /// Do not ask. Every refusal still holds.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Hand fan control back to the board's own curve. Idempotent.
     Release,
 }
@@ -114,6 +127,241 @@ pub fn run(cli: Cli) -> ExitCode {
 
 fn client(cfg: &config::Config) -> Result<Client, String> {
     Client::new(&cfg.tank.url, &token()?, &cfg.tls).map_err(|e| e.to_string())
+}
+
+/// `None` when the firmware has no calibration, which it says with a 404.
+fn calibration(c: &Client) -> Result<Option<Calibration>, client::Error> {
+    match c.calibration() {
+        Err(e) if e.status == Some(404) => Ok(None),
+        r => r.map(Some),
+    }
+}
+
+fn fan_diff(name: &str, c: &Client, want: &BoardFan) -> Result<u8, String> {
+    let e = |e: client::Error| e.to_string();
+    let temp = c.temp().map_err(e)?;
+    let cal = calibration(c).map_err(e)?;
+    let board = c.environment().map_err(e)?;
+    let diffs = want.diff(&board);
+    for d in &diffs {
+        println!("tank {name}: {d}");
+    }
+    let undeclared = want.declared().is_empty();
+    if undeclared {
+        println!("tank {name}: nothing declared in [tank.environment]; the board now has:");
+        print!("{}", want.board_table(&board));
+    } else if diffs.is_empty() {
+        println!("tank {name}: the board matches [tank.environment]");
+    }
+    let info = [
+        "fan_pwm_base_hz",
+        "fan_min_drive_percent",
+        "fan_cal_min_spin_percent",
+        "fan_cal_max_rpm",
+    ]
+    .map(|k| {
+        format!(
+            "{k} {}",
+            board
+                .get(k)
+                .map_or("absent".into(), |v| client::one_line(&v.to_string()))
+        )
+    });
+    let state = cal.as_ref().map_or("absent", |c| c.state.as_str());
+    println!(
+        "tank {name}: not managed: {}, calibration {state}",
+        info.join(", ")
+    );
+    if undeclared {
+        return Ok(0);
+    }
+    for why in board_fan::refusals(&want.over(&board), cal.as_ref(), &temp) {
+        eprintln!("<4>tankard: tank {name}: `fan apply` would refuse: {why}");
+    }
+    Ok(if diffs.is_empty() { 0 } else { 5 })
+}
+
+/// Who agrees to a `fan apply` write.
+pub enum Consent<'a> {
+    /// `--yes`.
+    Given,
+    /// Ask, and read the answer here.
+    Ask(&'a mut dyn BufRead),
+    /// Nobody to ask.
+    NoTerminal,
+}
+
+/// One reading of the board and what it means for the write.
+struct FanPlan {
+    before: Map<String, Value>,
+    temp: client::Temp,
+    diffs: Vec<board_fan::Diff>,
+    refused: Vec<String>,
+    /// What the operator agrees to; empty when there is nothing to send.
+    shown: String,
+}
+
+fn fan_plan(name: &str, c: &Client, want: &BoardFan) -> Result<FanPlan, String> {
+    let e = |e: client::Error| e.to_string();
+    let fan = c.fan().map_err(e)?;
+    let temp = c.temp().map_err(e)?;
+    // Before the settings: a sweep saves its result before it reports done.
+    let cal = calibration(c).map_err(e)?;
+    let before = c.environment().map_err(e)?;
+
+    let diffs = want.diff(&before);
+    let after = want.over(&before);
+    let mut refused = board_fan::refusals(&after, cal.as_ref(), &temp);
+    refused.extend(
+        diffs
+            .iter()
+            .filter(|d| d.have.is_none())
+            .map(|d| d.to_string()),
+    );
+    let mut shown = String::new();
+    if !diffs.is_empty() {
+        for d in &diffs {
+            shown += &format!("tank {name}: {d}\n");
+        }
+        let speed = match board_fan::expected_percent(&after, &temp) {
+            Some(expected) => outlook(fan.pwm.percent, expected),
+            None if refused.is_empty() => return Err("no expected speed".into()),
+            None => String::new(),
+        };
+        shown += &format!(
+            "The board's present values, to go back to:\n{}\ntank {name}: {}",
+            want.board_table(&before),
+            speed
+        );
+    }
+    Ok(FanPlan {
+        before,
+        temp,
+        diffs,
+        refused,
+        shown,
+    })
+}
+
+/// What the fan will do. One percent either way is rounding.
+fn outlook(now: u8, expected: u8) -> String {
+    if now.abs_diff(expected) <= 1 {
+        format!("the fan will stay about the same, {now}% now and about {expected}% after")
+    } else if expected > now {
+        format!(
+            "the fan will speed up from {now}% to about {expected}%, within about a second and with no ramp. Keep clear of the fans."
+        )
+    } else {
+        format!("the fan will slow down from {now}% to about {expected}%, with no ramp")
+    }
+}
+
+/// True when the write is refused, with the reasons printed.
+fn fan_refused(name: &str, plan: &FanPlan) -> bool {
+    for why in &plan.refused {
+        eprintln!("<3>tankard: tank {name}: fan apply refused, nothing sent: {why}");
+    }
+    !plan.refused.is_empty()
+}
+
+/// Only a typed `yes` agrees; end of input or a failed read does not.
+fn agreed(answer: &mut dyn BufRead) -> bool {
+    print!("Write this to the board? Only \"yes\" is accepted: ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    answer.read_line(&mut line).is_ok() && line.trim() == "yes"
+}
+
+/// Reads everything, decides, asks, writes once, then trusts only what it reads back.
+pub fn fan_apply(
+    name: &str,
+    c: &Client,
+    want: &BoardFan,
+    consent: Consent<'_>,
+) -> Result<u8, String> {
+    let mut plan = fan_plan(name, c, want)?;
+    if plan.diffs.is_empty() {
+        println!("tank {name}: the board matches [tank.environment], nothing sent");
+        return Ok(0);
+    }
+    if fan_refused(name, &plan) {
+        return Ok(3);
+    }
+    println!("{}", plan.shown);
+
+    let not_sent = |why: &str| {
+        eprintln!("<3>tankard: tank {name}: nothing sent: {why}");
+        Ok(3)
+    };
+    match consent {
+        Consent::Given => {}
+        Consent::NoTerminal => {
+            return not_sent(
+                "stdin is not a terminal to ask on; use --yes to apply without asking",
+            );
+        }
+        Consent::Ask(answer) => {
+            if !agreed(answer) {
+                return not_sent("the answer was not \"yes\"");
+            }
+            // The board may have changed while the question was open.
+            let shown = plan.shown;
+            plan = fan_plan(name, c, want)?;
+            if fan_refused(name, &plan) {
+                return Ok(3);
+            }
+            if plan.shown != shown {
+                return not_sent("the values shown have changed since; run it again");
+            }
+        }
+    }
+    let FanPlan {
+        before,
+        temp,
+        diffs,
+        ..
+    } = plan;
+
+    let posted = c.patch_environment(&EnvironmentPatch::Fan(want.only(&diffs)));
+    if let Err(e) = &posted {
+        eprintln!("<4>tankard: tank {name}: {e}; reading the settings back");
+    }
+    let unread = |e: client::Error| {
+        format!("tank {name}: the write was sent but not confirmed, the board may be changed: {e}")
+    };
+    let now = c.environment().map_err(unread)?;
+    let cal = calibration(c).map_err(unread)?;
+    for line in board_fan::changed_elsewhere(want, &before, &now) {
+        println!("tank {name}: changed meanwhile, not by this command: {line}");
+    }
+    let mut wrong: Vec<String> = want
+        .diff(&now)
+        .iter()
+        .map(|d| format!("not applied: {d}"))
+        .collect();
+    wrong.extend(board_fan::refusals(&now, cal.as_ref(), &temp));
+    if !wrong.is_empty() {
+        for w in wrong {
+            eprintln!("<3>tankard: tank {name}: after the write: {w}");
+        }
+        return Err(format!(
+            "tank {name}: the board is not as declared and may be partly changed"
+        ));
+    }
+    println!("tank {name}: applied and read back");
+
+    std::thread::sleep(Duration::from_secs(3));
+    match c.fan() {
+        Ok(f) => println!(
+            "tank {name}: fan {}% {} rpm, calibrated top {} rpm",
+            f.pwm.percent,
+            f.fan.rpm,
+            now.get("fan_cal_max_rpm")
+                .map_or("unknown".into(), |v| client::one_line(&v.to_string()))
+        ),
+        Err(e) => eprintln!("<4>tankard: tank {name}: {e}"),
+    }
+    Ok(0)
 }
 
 fn dispatch(cli: &Cli) -> Result<ExitCode, String> {
@@ -192,6 +440,31 @@ fn dispatch(cli: &Cli) -> Result<ExitCode, String> {
                     "already released"
                 }
             );
+        }
+        Cmd::Fan {
+            action: Some(action @ (FanAction::Diff | FanAction::Apply { .. })),
+        } => {
+            let want = &cfg.tank.environment;
+            if want.declared().is_empty() && matches!(action, FanAction::Apply { .. }) {
+                println!("tank {name}: nothing declared in [tank.environment]");
+                return Ok(ExitCode::SUCCESS);
+            }
+            let c = client(&cfg)?;
+            return match action {
+                FanAction::Apply { yes } => {
+                    let mut stdin = std::io::stdin().lock();
+                    let consent = if *yes {
+                        Consent::Given
+                    } else if stdin.is_terminal() {
+                        Consent::Ask(&mut stdin)
+                    } else {
+                        Consent::NoTerminal
+                    };
+                    fan_apply(&name, &c, want, consent)
+                }
+                _ => fan_diff(&name, &c, want),
+            }
+            .map(ExitCode::from);
         }
         Cmd::Led { state: None } => {
             let s = client(&cfg)?.status().map_err(|e| e.to_string())?;

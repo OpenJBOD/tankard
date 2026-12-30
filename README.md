@@ -19,7 +19,12 @@ tankard_fan_target_percent{tank="shelf-a"} 42
 ...
 ```
 
-**Status: early, pre-releases only.** By default the daemon is in shadow mode: it exports the fan target but never sets the fan. `fan.mode = "drive"` sets it, and is refused unless the board takes the fan back from a silent host; otherwise a daemon that dies would leave the fan stuck at its last speed. Tank `main` can do that ([#12](https://github.com/OpenJBOD/tank/pull/12)), but it is off by default and in no release yet. In drive mode, after a drive is pulled while the shelf is on, the fan holds 100% until the drive is back, the shelf is power cycled or the daemon restarts. Drive mode has not turned a real fan yet. [DESIGN.md](DESIGN.md) has the conditions.
+**Status: early, pre-releases only.** There are two ways to control the fan:
+
+- The CLI can [store a fan curve on the board](#the-boards-own-fan-curve), which the board then runs by itself. That has been tested on one real board with one fan.
+- The daemon can set the fan from the drive temperatures. By default it does not: in shadow mode it only exports the fan target. `fan.mode = "drive"` sets the fan, and is refused unless the board takes the fan back from a silent host; otherwise a daemon that dies would leave the fan stuck at its last speed. Tank `main` can do that ([#12](https://github.com/OpenJBOD/tank/pull/12)), but it is off by default and in no release yet. Drive mode has not turned a real fan yet.
+
+In drive mode, after a drive is pulled while the shelf is on, the fan holds 100% until the drive is back, the shelf is power cycled or the daemon restarts. `fan apply` refuses while external fan control is on, so store `fan_external_timeout_s` with it before you turn that on. [DESIGN.md](DESIGN.md) has all the conditions.
 
 ## Requirements
 
@@ -45,7 +50,7 @@ Run all the steps in one shell: later ones use `$name` and the cloned directory.
 
 1. Download the binary, or build it with `cargo build --release`. Take the newest tag from the [releases page](https://gitlab.com/dunn.dev/tankard/-/releases), and `linux-arm64` on ARM.
    ```sh
-   v=v0.1.0-rc.2 f=tankard-linux-amd64
+   v=v0.1.0-rc.3 f=tankard-linux-amd64
    git clone --branch $v https://gitlab.com/dunn.dev/tankard && cd tankard
    for s in "" .sha256 .bundle; do
      curl -fLO "https://gitlab.com/api/v4/projects/89471377/packages/generic/tankard/$v/$f$s"
@@ -123,6 +128,8 @@ If node_exporter already runs with a textfile directory (`--collector.textfile.d
 ```sh
 tankard --tank <name> status | temp | fan | led [on|off] | power [on|off] | check-config [--dropin]
 tankard --tank <name> wait --timeout 120   # until the shelf is powered
+tankard --tank <name> fan diff             # how the board's fan settings differ from the config
+tankard --tank <name> fan apply [--yes]    # ask, write them to the board and read them back
 tankard --tank <name> fan release          # hand fan control back to the board
 tankard --tank <name> run                  # the daemon, normally started by systemd
 ```
@@ -136,7 +143,29 @@ sudo systemd-run --pipe --wait -p LoadCredential=token:/etc/credstore/tankard-$n
 
 `power off` is refused until you set `power.off_guard` to a script of your own that exits 0 only when the shelf may lose power, for example when no pool on it is imported.
 
-Exit codes: 0 ok, 1 error (also a token rejected during `wait`), 2 usage, 3 power-off refused, 4 `wait` timed out.
+Exit codes: 0 ok, 1 error (also a token rejected during `wait`), 2 usage, 3 `power off` or `fan apply` refused, or `fan apply` not confirmed, with nothing sent, 4 `wait` timed out, 5 `fan diff` found a difference.
+
+### The board's own fan curve
+
+The board runs a fan curve of its own and needs no host for it. It follows the board's temperature probe, onboard or on the header, **not the drives**. Declare it in the config; a key you leave out is neither compared nor written.
+
+```toml
+[tank.environment]
+fan_curve = [[25.0, 30.0], [35.0, 40.0], [40.0, 55.0], [45.0, 75.0], [50.0, 100.0]]
+fan_hysteresis_percent = 5
+```
+
+With nothing declared, `fan diff` prints the settings the board has now, ready to paste into the config. Otherwise it shows what differs and warns about anything `fan apply` would refuse. `fan apply` prints the old values and whether the fan will speed up, slow down or stay about the same, then asks. Only `yes` goes on: it reads the board again, stops if anything shown has changed, writes the difference once and reads it back. `--yes` skips the question, not the checks below; without a terminal and without `--yes` nothing is sent. **The fan changes to the new speed at once, up or down, with no ramp**, so keep clear of the fans. Exit 1 after a write means the board may be partly changed: run `fan diff`.
+
+`fan apply` refuses, and has no flag to override, when:
+
+- the curve starts at 0%, which stops the fans, or below the board's minimum drive or calibrated minimum spin, or not above the hysteresis;
+- the board has no stored fan calibration, or one may be running;
+- external fan control is on, so the curve would not run;
+- the chosen probe gives no reading;
+- the firmware lacks a declared key. v1.0.0-rc is always refused, because it has no calibration.
+
+To take the fan back from a host, first stop whatever sets it, a tankard daemon in drive mode included. Then run `fan release`, then `fan apply`. A daemon that is still running may answer the release with full speed.
 
 ## More
 

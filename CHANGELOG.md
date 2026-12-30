@@ -4,6 +4,15 @@
 - `fan.mode = "drive"` (default `shadow`): posts the fan target each tick while the board advertises `fan_external_timeout_s`, has external control on, a stored calibration and no calibration running; `tankard_fan_driving` shows whether it took. `tankard_fan_held_without_timeout` is 1 when external control is on and the board will not end it by itself. `contrib/alerts.yml` has a rule for each.
 - fix: the board's minimum drive and calibrated minimum spin are part of the floor; in drive mode a missing one gives 100%.
 
+## 0.1.0-rc.3 - 2026-12-29
+The CLI can read, compare and set the fan curve that the board runs on its own. The daemon is still in shadow mode: it never sets the fan. `fan apply` was tested on one real board with one fan, 10% to 20% and back, on a development build of Tank; not yet on a full shelf.
+
+- feat: `[tank.environment]` declares the board's own fan settings: `fan_curve`, `fan_hysteresis_percent`, `fan_update_interval_ms`, `primary_temp_source` and `fan_external_timeout_s`. `fan diff` shows how the board differs (exit 5), or the board's settings as config text when nothing is declared, and never writes. `fan apply` says what the fan will do, asks, writes the difference and reads it back, or sends nothing with exit 3; `--yes` skips the question but no refusal. The board's curve reads the board's probe, not the drives, and a new curve changes the fan speed at once with no ramp. The daemon still cannot write settings.
+- change: `fan release` sends only `use_external_fan_control` instead of the whole block, so it cannot undo another client's change. Stop a drive-mode daemon before it.
+- fix: a read whose connection the board closed is tried once more on a new one. The board drops a connection after 10 s without a request, as long as the poll interval, so another client that kept it busy made a poll fail with `Peer disconnected`. Writes are never retried. The daemon now feeds the systemd watchdog after each board read, so slow retries do not stop it.
+- fix: text from the board is cut at 200 characters and loses control characters before `status`, `temp` and `fan` print it, so a hostile board cannot steer the terminal or fake a line.
+- fix: tank-mock merges a settings POST as the firmware does. It and the docs said that the firmware replaces the block.
+
 ## 0.1.0-rc.2 - 2026-12-25
 Metrics over a loopback port, so the unprivileged systemd unit needs no shared directory. The daemon is still in shadow mode: it never sets the fan. Tested on a Debian 13 virtual machine under the shipped unit, with a stand-in board and an emulated drive; not yet with a real board or drive.
 

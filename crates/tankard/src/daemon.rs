@@ -193,6 +193,8 @@ impl<'a> Daemon<'a> {
     pub fn tick(&mut self, now: Instant, unix: u64, beat: &mut dyn FnMut()) -> std::io::Result<()> {
         let r = self.client.status();
         let status = self.note("status", r);
+        // One read can take 20 s, and systemd waits 60 s for a beat: beat after every request.
+        beat();
         if status.is_some() && self.board_ok != Some(true) {
             log(6, "board reachable");
         }
@@ -208,6 +210,7 @@ impl<'a> Daemon<'a> {
         if status.is_some() && self.firmware.is_none() {
             let r = self.client.device_info();
             self.firmware = self.note("device_info", r);
+            beat();
         }
         // An unrecognised state is unknown (None), like a failed read: never off.
         let powered = status.as_ref().and_then(|s| match s.power.state.as_str() {
@@ -233,6 +236,7 @@ impl<'a> Daemon<'a> {
                     Ok(s) => self.environment = Some(s.environment),
                     Err(e) => log(4, &format!("settings read failed: {e}")),
                 }
+                beat();
             }
             self.smart.start(now);
             // Without this the first target is always 100, and it takes minutes to ramp down.
@@ -286,8 +290,10 @@ impl<'a> Daemon<'a> {
                 .note("temp", r)
                 .filter(|t| matches!(t.active_source.as_str(), "onboard" | "header" | "rp2040"))
                 .map(|t| t.active_temperature);
+            beat();
             let r = self.client.fan();
             tach_valid = self.note("fan", r).and_then(|f| f.fan.tach_valid);
+            beat();
         }
         // v1.0.0-rc reports neither limit; shadow mode still has a target there.
         let missing = if self.writer.is_some() { 100.0 } else { 0.0 };
@@ -302,11 +308,10 @@ impl<'a> Daemon<'a> {
                 "shadow",
             )
         };
-        let driving = self.drive(status.is_some(), powered, &mut target);
+        let driving = self.drive(status.is_some(), powered, &mut target, beat);
         if driving == Some(true) {
             mode = "drive";
         }
-        beat();
         let fan = FanShadow {
             inputs: self
                 .drives
@@ -353,10 +358,17 @@ impl<'a> Daemon<'a> {
 
     /// Post this round's duty. `None` in shadow mode, else whether the board
     /// took the computed target.
-    fn drive(&mut self, board_up: bool, powered: Option<bool>, target: &mut u8) -> Option<bool> {
+    fn drive(
+        &mut self,
+        board_up: bool,
+        powered: Option<bool>,
+        target: &mut u8,
+        beat: &mut dyn FnMut(),
+    ) -> Option<bool> {
         self.writer.as_ref()?;
         // Right before the post, because a sweep can start at any time.
         let calibrating = if board_up { self.calibrating() } else { None };
+        beat();
         let writer = self.writer.as_ref()?;
         let refusal =
             drive_refusal(self.environment.as_ref(), self.intervals.board).or(match calibrating {
@@ -389,6 +401,7 @@ impl<'a> Daemon<'a> {
         // Set before the reply: a lost one may still have landed.
         self.holding = true;
         let sent = writer.fan_set(percent);
+        beat();
         match &sent {
             Ok(()) => {
                 if self.set_failed {

@@ -134,6 +134,13 @@ impl Rig {
 
     pub const STANDBY: &'static str = r#"{"smartctl":{"exit_status":2,"messages":[{"string":"Device is in STANDBY mode, exit(2)"}]}}"#;
 
+    /// Add a `[tank.environment]` table with these lines.
+    pub fn declare(&self, lines: &str) {
+        let mut text = std::fs::read_to_string(&self.cfg).unwrap();
+        text.push_str(&format!("[tank.environment]\n{lines}\n"));
+        std::fs::write(&self.cfg, text).unwrap();
+    }
+
     pub fn command(&self, args: &[&str]) -> Command {
         let mut c = Command::new(BIN);
         c.args(["-c", self.cfg.to_str().unwrap()])

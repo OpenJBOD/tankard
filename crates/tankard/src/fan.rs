@@ -89,6 +89,11 @@ impl Controller {
         &self.curve
     }
 
+    /// The duty the fan really has. The next step's drop is measured from it.
+    pub fn running_at(&mut self, percent: u8) {
+        self.last_target = Some(percent);
+    }
+
     pub fn step(&mut self, input: Option<f64>, tank_floor: Option<f64>) -> u8 {
         let (Some(input), Some(tank_floor)) = (input.filter(|c| c.is_finite()), tank_floor) else {
             self.last_input = None;

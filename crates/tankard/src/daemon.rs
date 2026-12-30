@@ -50,6 +50,8 @@ pub struct Daemon<'a> {
     expires: Option<bool>,
     refusal: Option<&'static str>,
     set_failed: bool,
+    /// The last tick's computed target reached the board.
+    landed: bool,
     /// Drives seen since the shelf was last off (drive mode).
     known_drives: BTreeSet<String>,
     prev_uptime: Option<u64>,
@@ -166,6 +168,7 @@ impl<'a> Daemon<'a> {
             expires: None,
             refusal: None,
             set_failed: false,
+            landed: false,
             known_drives: BTreeSet::new(),
             prev_uptime: None,
             reboots_seen: 0,
@@ -292,7 +295,12 @@ impl<'a> Daemon<'a> {
                 .map(|t| t.active_temperature);
             beat();
             let r = self.client.fan();
-            tach_valid = self.note("fan", r).and_then(|f| f.fan.tach_valid);
+            let fan = self.note("fan", r);
+            tach_valid = fan.as_ref().and_then(|f| f.fan.tach_valid);
+            // After a start, a refusal or a failed post the fan is not at our last target.
+            if let (true, false, Some(f)) = (self.writer.is_some(), self.landed, &fan) {
+                self.controller.running_at(f.pwm.percent);
+            }
             beat();
         }
         // v1.0.0-rc reports neither limit; shadow mode still has a target there.
@@ -309,7 +317,8 @@ impl<'a> Daemon<'a> {
             )
         };
         let driving = self.drive(status.is_some(), powered, &mut target, beat);
-        if driving == Some(true) {
+        self.landed = driving == Some(true);
+        if self.landed {
             mode = "drive";
         }
         let fan = FanShadow {

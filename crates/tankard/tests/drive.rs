@@ -579,10 +579,10 @@ fn a_board_reboot_is_driven_again_on_the_next_answer() {
     );
     assert_eq!(
         sets(&r),
-        [42, 95],
-        "ramps down from the 100 of a silent board"
+        [42, 42],
+        "starts from the duty the rebooted board reports"
     );
-    assert_eq!(board_fan(&r), ("external".to_owned(), 95));
+    assert_eq!(board_fan(&r), ("external".to_owned(), 42));
 }
 
 #[test]
@@ -644,7 +644,13 @@ fn losing_the_capability_leaves_the_fan_at_full() {
         toggle(&r, false);
         let t = tick(&r, &mut d);
         assert_eq!(driving(&t).as_deref(), Some("1"), "{name}: {t}");
-        assert_eq!(sets(&r).len(), 3, "{name}");
+        // With external control off the board has already gone back to its own 40%.
+        let next = if name == "external off" { 42 } else { 95 };
+        assert_eq!(
+            sets(&r),
+            [42, 100, next],
+            "{name}: steps from the real duty"
+        );
     }
 }
 
@@ -776,4 +782,33 @@ fn the_mock_expires_a_silent_host() {
     assert_eq!(fan(), expired, "a reboot forgets the last set");
     r.mock.set_env(TIMEOUT, Some(json!(0)));
     assert_eq!(fan().0, "external", "0 never expires");
+}
+
+#[test]
+fn a_start_onto_a_fast_fan_steps_down() {
+    let r = capable();
+    let cfg = load(&r, Some("drive"));
+    let writer = FanWriter::new(&r.mock.url(), "tok-a", &TlsSection::http()).unwrap();
+    writer.fan_set(100).unwrap();
+    let mut d = daemon(&r, &cfg);
+    tick(&r, &mut d);
+    tick(&r, &mut d);
+    assert_eq!(sets(&r), [100, 95, 90]);
+}
+
+#[test]
+fn failed_posts_do_not_add_up_to_a_sudden_drop() {
+    let r = capable();
+    let cfg = load(&r, Some("drive"));
+    let writer = FanWriter::new(&r.mock.url(), "tok-a", &TlsSection::http()).unwrap();
+    writer.fan_set(100).unwrap();
+    let mut d = daemon(&r, &cfg);
+    tick(&r, &mut d);
+    r.mock.set_fan_set_fail(Some(500));
+    for _ in 0..4 {
+        tick(&r, &mut d);
+    }
+    r.mock.set_fan_set_fail(None);
+    tick(&r, &mut d);
+    assert_eq!(sets(&r), [100, 95, 90]);
 }

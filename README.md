@@ -1,10 +1,9 @@
 ![hero](hero.svg)
 
-# dunn.dev/tankard
+# tankard
 
-[![pipeline](https://gitlab.com/dunn.dev/tankard/badges/main/pipeline.svg)](https://gitlab.com/dunn.dev/tankard/-/pipelines)
+[![CI](https://github.com/OpenJBOD/tankard/actions/workflows/ci.yml/badge.svg)](https://github.com/OpenJBOD/tankard/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
-![built with GitLab](https://img.shields.io/badge/built_with-GitLab-fc6d26?logo=gitlab)
 
 A Linux daemon and CLI for [OpenJBOD](https://github.com/OpenJBOD) boards running the [Tank](https://github.com/OpenJBOD/tank) firmware. It reads the board and the shelf's drives, serves Prometheus metrics, works out the fan speed the drives need, and powers the shelf off only when a check you supply passes. One Rust binary, one systemd instance per board.
 
@@ -30,7 +29,7 @@ In drive mode, after a drive is pulled while the shelf is on, the fan holds 100%
 
 - Linux with systemd, and `smartmontools`.
 - Prometheus on the same host, to scrape a loopback port. If you already run node_exporter, a [textfile](#textfile-instead-of-a-port) works too.
-- For the install steps, `git`, `curl`, `openssl` and [cosign](https://docs.sigstore.dev/cosign/system_config/installation/). On Debian 13: `sudo apt install git curl openssl cosign`.
+- For the install steps, `git`, `curl` and `openssl`. To check where the binary was built, also the [GitHub CLI](https://cli.github.com) 2.49 or newer; Debian 13 ships an older one.
 - For the released x86-64 binary, glibc 2.39 or newer (Debian 13, Ubuntu 24.04, RHEL 10, current Fedora). To build from source, Rust 1.100 or newer.
 - A board with one of these firmwares:
 
@@ -40,7 +39,7 @@ In drive mode, after a drive is pulled while the shelf is on, the fan holds 100%
 | v1.0.0-rc | shadow mode only, without fan mode, board target and tach validity |
 | v0.9.9 and older, MicroPython | no, they have no API tokens |
 
-v1.0.0-rc and `main` both call themselves 1.0.0; the `build` label of `openjbod_info` tells them apart. Both have a bug that can hang the board right after a reboot until power is cut; the fix is proposed in [#20](https://github.com/OpenJBOD/tank/pull/20).
+v1.0.0-rc and `main` both call themselves 1.0.0; the `build` label of `openjbod_info` tells them apart. v1.0.0-rc has a bug that can hang the board right after a reboot until power is cut; [#20](https://github.com/OpenJBOD/tank/pull/20) fixed it on `main`.
 
 On Unraid, use the [Unraid plugin](https://github.com/pcs3rd/unraid-openjbod-stats) instead.
 
@@ -48,16 +47,15 @@ On Unraid, use the [Unraid plugin](https://github.com/pcs3rd/unraid-openjbod-sta
 
 Run all the steps in one shell: later ones use `$name` and the cloned directory.
 
-1. Download the binary, or build it with `cargo build --release`. Take the newest tag from the [releases page](https://gitlab.com/dunn.dev/tankard/-/releases), and `linux-arm64` on ARM.
+1. Download the binary, or build it with `cargo build --release`. Take the newest tag from the [releases page](https://github.com/OpenJBOD/tankard/releases), and `linux-arm64` on ARM.
    ```sh
-   v=v0.1.0-rc.3 f=tankard-linux-amd64
-   git clone --branch $v https://gitlab.com/dunn.dev/tankard && cd tankard
-   for s in "" .sha256 .bundle; do
-     curl -fLO "https://gitlab.com/api/v4/projects/89471377/packages/generic/tankard/$v/$f$s"
+   v=v0.1.0-rc.4 f=tankard-linux-amd64
+   git clone --branch $v https://github.com/OpenJBOD/tankard && cd tankard
+   for s in "" .sha256; do
+     curl -fLO "https://github.com/OpenJBOD/tankard/releases/download/$v/$f$s"
    done
    sha256sum -c $f.sha256
-   cosign verify-blob $f --bundle $f.bundle --insecure-ignore-tlog=true \
-     --key https://gitlab.com/dunn.dev/pipeline/-/raw/main/containers/estate.pub
+   gh attestation verify $f --repo OpenJBOD/tankard   # optional, needs gh auth login
    sudo install -m 0755 $f /usr/bin/tankard
    ```
    Then install the units and create the directories.

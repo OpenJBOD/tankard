@@ -2,7 +2,7 @@
 # `tankard --tank <name> check-config --dropin` prints it.
 [Unit]
 Description=tankard companion for OpenJBOD Tank board %i
-Documentation=https://gitlab.com/dunn.dev/tankard
+Documentation=https://github.com/OpenJBOD/tankard
 After=network-online.target
 Wants=network-online.target
 PartOf=tankard.target

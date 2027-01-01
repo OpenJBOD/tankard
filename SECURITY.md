@@ -6,7 +6,8 @@ is in scope.
 
 ## Reporting a vulnerability
 
-Email **andrew@dunn.dev** with the subject line `[SECURITY] tankard`. Include:
+Use [Report a vulnerability](https://github.com/OpenJBOD/tankard/security/advisories/new), or email
+**andrew@dunn.dev** with the subject line `[SECURITY] tankard`. Include:
 
 - The version affected (commit SHA or tag).
 - A description of the issue and its impact.

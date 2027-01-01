@@ -1,9 +1,4 @@
-![hero](hero.svg)
-
-# tankard
-
-[![CI](https://github.com/OpenJBOD/tankard/actions/workflows/ci.yml/badge.svg)](https://github.com/OpenJBOD/tankard/actions/workflows/ci.yml)
-[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+# OpenJBOD Tankard
 
 A Linux daemon and CLI for [OpenJBOD](https://github.com/OpenJBOD) boards running the [Tank](https://github.com/OpenJBOD/tank) firmware. It reads the board and the shelf's drives, serves Prometheus metrics, works out the fan speed the drives need, and powers the shelf off only when a check you supply passes. One Rust binary, one systemd instance per board.
 

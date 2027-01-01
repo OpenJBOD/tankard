@@ -1,8 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.1.0-rc.4 - 2026-12-31
+The daemon can now set the fan from the drive temperatures, if you turn that on. By default it still only exports the target. First release from the OpenJBOD organization.
+
 - tankard moved to https://github.com/OpenJBOD/tankard. Releases are built by GitHub Actions and carry a GitHub build attestation instead of a cosign bundle; releases up to 0.1.0-rc.3 stay at https://gitlab.com/dunn.dev/tankard.
-- `fan.mode = "drive"` (default `shadow`): posts the fan target each tick while the board advertises `fan_external_timeout_s`, has external control on, a stored calibration and no calibration running; `tankard_fan_driving` shows whether it took. `tankard_fan_held_without_timeout` is 1 when external control is on and the board will not end it by itself. `contrib/alerts.yml` has a rule for each.
+- feat: `fan.mode = "drive"` (default `shadow`): posts the fan target each tick while the board advertises `fan_external_timeout_s`, has external control on, a stored calibration and no calibration running; `tankard_fan_driving` shows whether it took. `tankard_fan_held_without_timeout` is 1 when external control is on and the board will not end it by itself. `contrib/alerts.yml` has a rule for each.
 - Drive mode was tested on one real board with one fan, 10% to 40% and back, on a development build of Tank and with made-up drive temperatures: when tankard was killed at 20%, the board returned to its own 10% within its 30 s timeout. Not yet on a full shelf.
 - fix: the board's minimum drive and calibrated minimum spin are part of the floor; in drive mode a missing one gives 100%.
 
